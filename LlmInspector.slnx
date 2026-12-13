@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LlmInspector.App/LlmInspector.App.csproj" />
+    <Project Path="src/LlmInspector.Core/LlmInspector.Core.csproj" />
+    <Project Path="src/LlmInspector.Gpu.Nvidia/LlmInspector.Gpu.Nvidia.csproj" />
+    <Project Path="src/LlmInspector.Ollama/LlmInspector.Ollama.csproj" />
+    <Project Path="src/LlmInspector.Platform.Windows/LlmInspector.Platform.Windows.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LlmInspector.Tests/LlmInspector.Tests.csproj" />
+  </Folder>
+</Solution>

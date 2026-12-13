@@ -1,0 +1,419 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:LlmInspector.App.ViewModels"
+        xmlns:ctrl="using:LlmInspector.App.Controls"
+        x:Class="LlmInspector.App.Views.MainWindow"
+        x:DataType="vm:MainWindowViewModel"
+        Title="LLM Inspector v0.1.0-alpha.1"
+        Width="1220" Height="780"
+        MinWidth="920" MinHeight="600">
+
+  <Grid RowDefinitions="Auto,*">
+    <!-- Top Status Bar -->
+    <Border Grid.Row="0" Padding="12,8" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}">
+      <Grid ColumnDefinitions="*,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+          <TextBlock Text="LLM Inspector" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
+          <Border Padding="6,2" CornerRadius="3" BorderThickness="1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}">
+            <TextBlock Text="{Binding StatusMonitorText}" FontSize="12"/>
+          </Border>
+          <Border Padding="6,2" CornerRadius="3" BorderThickness="1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}">
+            <TextBlock Text="{Binding StatusOllamaText}" FontSize="12"/>
+          </Border>
+          <Border Padding="6,2" CornerRadius="3" BorderThickness="1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}">
+            <TextBlock Text="{Binding StatusProxyText}" FontSize="12"/>
+          </Border>
+          <TextBlock Text="{Binding StatusAppFootprintText}" Classes="muted" VerticalAlignment="Center"/>
+        </StackPanel>
+
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+          <Button Content="Start / Pause" Command="{Binding ToggleMonitoringCommand}" Padding="10,4"/>
+          <Button Content="Refresh" Command="{Binding RefreshNowCommand}" Padding="10,4"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- Main Body: Left Nav + Content -->
+    <Grid Grid.Row="1" ColumnDefinitions="210,*">
+      <!-- Left Navigation -->
+      <Border Grid.Column="0" Padding="8" BorderThickness="0,0,1,0" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}">
+        <Grid RowDefinitions="*,Auto">
+          <StackPanel Spacing="4">
+            <Button Content="{Binding NavOverviewLabel}" Command="{Binding NavigateCommand}" CommandParameter="{x:Static vm:NavPage.Overview}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="10,8"/>
+            <Button Content="{Binding NavInferenceLabel}" Command="{Binding NavigateCommand}" CommandParameter="{x:Static vm:NavPage.Inference}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="10,8"/>
+            <Button Content="{Binding NavPlacementLabel}" Command="{Binding NavigateCommand}" CommandParameter="{x:Static vm:NavPage.ModelPlacement}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="10,8"/>
+            <Button Content="{Binding NavHardwareLabel}" Command="{Binding NavigateCommand}" CommandParameter="{x:Static vm:NavPage.Hardware}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="10,8"/>
+            <Button Content="{Binding NavHistoryLabel}" Command="{Binding NavigateCommand}" CommandParameter="{x:Static vm:NavPage.History}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="10,8"/>
+            <Button Content="{Binding NavSettingsLabel}" Command="{Binding NavigateCommand}" CommandParameter="{x:Static vm:NavPage.Settings}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="10,8"/>
+          </StackPanel>
+
+          <StackPanel Grid.Row="1" Spacing="2" Margin="4,8">
+            <TextBlock Text="Reliability Legend" FontSize="11" FontWeight="SemiBold"/>
+            <TextBlock Text="[M] Measured  [D] Derived" Classes="muted"/>
+            <TextBlock Text="[E] Estimated [U] Unavailable" Classes="muted"/>
+            <TextBlock Text="[S] Stale" Classes="muted"/>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <!-- Content Area -->
+      <ScrollViewer Grid.Column="1" Padding="16">
+        <Panel>
+
+          <!-- 1. OVERVIEW -->
+          <StackPanel IsVisible="{Binding IsOverviewVisible}" Spacing="12">
+            <TextBlock Text="Overview" FontSize="18" FontWeight="Bold"/>
+
+            <Grid ColumnDefinitions="*,*,*,*,*">
+              <Border Grid.Column="0" Classes="panel" Margin="0,0,8,0">
+                <StackPanel Spacing="3">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="CPU" Classes="muted"/>
+                    <TextBlock Grid.Column="1" Text="{Binding CpuTag}" Classes="tag"/>
+                  </Grid>
+                  <TextBlock Text="{Binding CpuHeadline}" Classes="kpi-value"/>
+                  <TextBlock Text="{Binding CpuSubtext}" Classes="muted" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+              </Border>
+
+              <Border Grid.Column="1" Classes="panel" Margin="0,0,8,0">
+                <StackPanel Spacing="3">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="GPU" Classes="muted"/>
+                    <TextBlock Grid.Column="1" Text="{Binding GpuTag}" Classes="tag"/>
+                  </Grid>
+                  <TextBlock Text="{Binding GpuHeadline}" Classes="kpi-value"/>
+                  <TextBlock Text="{Binding GpuSubtext}" Classes="muted" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+              </Border>
+
+              <Border Grid.Column="2" Classes="panel" Margin="0,0,8,0">
+                <StackPanel Spacing="3">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="VRAM" Classes="muted"/>
+                    <TextBlock Grid.Column="1" Text="{Binding VramTag}" Classes="tag"/>
+                  </Grid>
+                  <TextBlock Text="{Binding VramHeadline}" FontSize="18" FontWeight="SemiBold"/>
+                  <TextBlock Text="{Binding VramSubtext}" Classes="muted" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+              </Border>
+
+              <Border Grid.Column="3" Classes="panel" Margin="0,0,8,0">
+                <StackPanel Spacing="3">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="RAM" Classes="muted"/>
+                    <TextBlock Grid.Column="1" Text="{Binding RamTag}" Classes="tag"/>
+                  </Grid>
+                  <TextBlock Text="{Binding RamHeadline}" FontSize="18" FontWeight="SemiBold"/>
+                  <TextBlock Text="{Binding RamSubtext}" Classes="muted" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+              </Border>
+
+              <Border Grid.Column="4" Classes="panel">
+                <StackPanel Spacing="3">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="Generation" Classes="muted"/>
+                    <TextBlock Grid.Column="1" Text="{Binding GenSpeedTag}" Classes="tag"/>
+                  </Grid>
+                  <TextBlock Text="{Binding GenSpeedHeadline}" FontSize="20" FontWeight="SemiBold"/>
+                  <TextBlock Text="{Binding GenSpeedSubtext}" Classes="muted" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <!-- Time-Series Comparison Chart -->
+            <Border Classes="panel">
+              <StackPanel Spacing="6">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="CPU % (Blue) / GPU % (Green) / Generation tok/s (Amber)" Classes="section-title"/>
+                  <TextBlock Grid.Column="1" Text="{Binding SelectedIntervalMs, StringFormat='Interval: {0} ms'}" Classes="muted"/>
+                </Grid>
+                <ctrl:TimeSeriesChartControl Height="170" MaxPoints="120" Series="{Binding OverviewComparisonSeries}"/>
+              </StackPanel>
+            </Border>
+
+            <!-- Ollama Endpoint + Loaded Models Summary -->
+            <Border Classes="panel">
+              <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Ollama Runtime &amp; Loaded Models" Classes="section-title"/>
+                  <TextBlock Grid.Column="1" Text="{Binding OllamaEndpointText}" Classes="muted"/>
+                </Grid>
+                <TextBlock Text="{Binding OllamaDiscoverySource, StringFormat='Discovery: {0}'}" Classes="muted"/>
+                <ItemsControl ItemsSource="{Binding LoadedModels}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:ModelPlacementRowDisplay">
+                      <Border Padding="8" Margin="0,2" BorderThickness="1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}" CornerRadius="3">
+                        <Grid ColumnDefinitions="220,160,160,160,*">
+                          <TextBlock Grid.Column="0" Text="{Binding ModelName}" FontWeight="SemiBold"/>
+                          <TextBlock Grid.Column="1" Text="{Binding Summary}"/>
+                          <TextBlock Grid.Column="2" Text="{Binding GpuMemoryText, StringFormat='VRAM: {0}'}"/>
+                          <TextBlock Grid.Column="3" Text="{Binding CpuEstText, StringFormat='CPU Est: {0}'}"/>
+                          <TextBlock Grid.Column="4" Text="{Binding LayerOffloadText, StringFormat='Layers: {0}'}"/>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- 2. INFERENCE -->
+          <StackPanel IsVisible="{Binding IsInferenceVisible}" Spacing="12">
+            <TextBlock Text="Inference Performance" FontSize="18" FontWeight="Bold"/>
+
+            <Border Classes="panel">
+              <StackPanel Spacing="8">
+                <TextBlock Text="{Binding InferenceNoticeText}" TextWrapping="Wrap"/>
+                <StackPanel Orientation="Horizontal" Spacing="16" VerticalAlignment="Center">
+                  <CheckBox Content="Enable Detailed Proxy Mode (localhost)" IsChecked="{Binding DetailedProxyEnabled}"/>
+                  <TextBlock Text="{Binding ProxyStatusMessage}" Classes="muted" VerticalAlignment="Center"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+
+            <Border Classes="panel">
+              <StackPanel Spacing="6">
+                <TextBlock Text="Real-time Generation Speed (tok/s)" Classes="section-title"/>
+                <ctrl:TimeSeriesChartControl Height="150" MaxPoints="120" Series="{Binding InferenceChartSeries}"/>
+              </StackPanel>
+            </Border>
+
+            <!-- Active Requests -->
+            <Border Classes="panel">
+              <StackPanel Spacing="6">
+                <TextBlock Text="Active Inference Requests" Classes="section-title"/>
+                <ItemsControl ItemsSource="{Binding ActiveRequests}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:ActiveRequestRowDisplay">
+                      <Border Padding="8" Margin="0,2" BorderThickness="1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}" CornerRadius="3">
+                        <Grid ColumnDefinitions="80,150,110,110,110,150,*">
+                          <TextBlock Grid.Column="0" Text="{Binding RequestId}" FontFamily="Consolas"/>
+                          <TextBlock Grid.Column="1" Text="{Binding ModelName}" FontWeight="SemiBold"/>
+                          <TextBlock Grid.Column="2" Text="{Binding State}"/>
+                          <TextBlock Grid.Column="3" Text="{Binding CurrentTokSec, StringFormat='Cur: {0}'}"/>
+                          <TextBlock Grid.Column="4" Text="{Binding AvgTokSec, StringFormat='Avg: {0}'}"/>
+                          <TextBlock Grid.Column="5" Text="{Binding TokensText}"/>
+                          <TextBlock Grid.Column="6" Text="{Binding TtftText, StringFormat='TTFT: {0}'}"/>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Border>
+
+            <!-- Built-in Benchmark / Test Client -->
+            <Border Classes="panel">
+              <StackPanel Spacing="8">
+                <TextBlock Text="Internal Test Client (Uses Proxy when enabled)" Classes="section-title"/>
+                <Grid ColumnDefinitions="240,*,Auto,Auto">
+                  <ComboBox Grid.Column="0" ItemsSource="{Binding InstalledModelNames}" SelectedItem="{Binding SelectedBenchmarkModel}" HorizontalAlignment="Stretch" Margin="0,0,8,0"/>
+                  <TextBox Grid.Column="1" Text="{Binding BenchmarkPrompt}" Margin="0,0,8,0"/>
+                  <Button Grid.Column="2" Content="Run Test" Command="{Binding RunBenchmarkCommand}" IsEnabled="{Binding !IsBenchmarkRunning}" Margin="0,0,8,0"/>
+                  <Button Grid.Column="3" Content="Cancel" Command="{Binding CancelBenchmarkCommand}" IsEnabled="{Binding IsBenchmarkRunning}"/>
+                </Grid>
+                <TextBlock Text="{Binding BenchmarkResultText}" FontFamily="Consolas" FontSize="12"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <!-- 3. MODEL PLACEMENT -->
+          <StackPanel IsVisible="{Binding IsModelPlacementVisible}" Spacing="12">
+            <TextBlock Text="Model Placement &amp; Offload" FontSize="18" FontWeight="Bold"/>
+            <Border Classes="panel">
+              <TextBlock Text="{Binding PlacementNoteText}" TextWrapping="Wrap"/>
+            </Border>
+
+            <ItemsControl ItemsSource="{Binding LoadedModels}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:ModelPlacementRowDisplay">
+                  <Border Classes="panel" Margin="0,0,0,8">
+                    <StackPanel Spacing="6">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="{Binding ModelName}" FontSize="16" FontWeight="SemiBold"/>
+                        <TextBlock Grid.Column="1" Text="{Binding Summary}" FontWeight="SemiBold"/>
+                      </Grid>
+                      <Grid ColumnDefinitions="*,*,*,*" RowDefinitions="Auto,Auto">
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="{Binding ParamsAndArch, StringFormat='Params/Arch: {0}'}"/>
+                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding Quantization, StringFormat='Quant: {0}'}"/>
+                        <TextBlock Grid.Row="0" Grid.Column="2" Text="{Binding ModelSizeText, StringFormat='Model Size: {0}'}"/>
+                        <TextBlock Grid.Row="0" Grid.Column="3" Text="{Binding GpuMemoryText, StringFormat='VRAM (/api/ps): {0}'}"/>
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="{Binding CpuEstText, StringFormat='CPU Est: {0}'}"/>
+                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding VramRatioText, StringFormat='VRAM Ratio: {0}'}"/>
+                        <TextBlock Grid.Row="1" Grid.Column="2" Text="{Binding LayerOffloadText, StringFormat='Layers: {0}'}"/>
+                        <TextBlock Grid.Row="1" Grid.Column="3" Text="{Binding KvCacheText, StringFormat='KV Cache: {0}'}"/>
+                      </Grid>
+                      <TextBlock Text="{Binding ContextText}" Classes="muted"/>
+                      <TextBlock Text="{Binding ProvenanceNote}" Classes="muted" TextWrapping="Wrap"/>
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+
+          <!-- 4. HARDWARE -->
+          <StackPanel IsVisible="{Binding IsHardwareVisible}" Spacing="12">
+            <TextBlock Text="Hardware Monitor" FontSize="18" FontWeight="Bold"/>
+
+            <!-- CPU Section -->
+            <Border Classes="panel">
+              <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="{Binding CpuName, StringFormat='CPU: {0}'}" Classes="section-title"/>
+                  <TextBlock Grid.Column="1" Text="{Binding CpuCoresText}" Classes="muted"/>
+                </Grid>
+                <Grid ColumnDefinitions="*,*,*">
+                  <TextBlock Grid.Column="0" Text="{Binding CpuHeadline, StringFormat='Utilization: {0}'}"/>
+                  <TextBlock Grid.Column="1" Text="{Binding CpuClockText, StringFormat='Clock: {0}'}"/>
+                  <TextBlock Grid.Column="2" Text="{Binding CpuTempText, StringFormat='Temp: {0}'}"/>
+                </Grid>
+                <ctrl:TimeSeriesChartControl Height="100" MaxPoints="120" Series="{Binding CpuChartSeries}"/>
+                <ItemsControl ItemsSource="{Binding CoreUtilizationLabels}">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <WrapPanel Orientation="Horizontal"/>
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="x:String">
+                      <Border Padding="6,2" Margin="2" BorderThickness="1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}" CornerRadius="3">
+                        <TextBlock Text="{Binding}" FontSize="11" FontFamily="Consolas"/>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </Border>
+
+            <!-- GPU Section (Multi-GPU) -->
+            <ItemsControl ItemsSource="{Binding GpuCards}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:GpuCardDisplay">
+                  <Border Classes="panel" Margin="0,0,0,8">
+                    <StackPanel Spacing="8">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Text="{Binding Name, StringFormat='GPU: {0}'}" Classes="section-title"/>
+                        <TextBlock Grid.Column="1" Text="{Binding PcieLinkText, StringFormat='PCIe {0}'}" Classes="muted"/>
+                      </Grid>
+                      <Grid ColumnDefinitions="*,*,*,*" RowDefinitions="Auto,Auto">
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="{Binding UtilizationText, StringFormat='GPU Util: {0}'}"/>
+                        <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding VramText, StringFormat='VRAM: {0}'}"/>
+                        <TextBlock Grid.Row="0" Grid.Column="2" Text="{Binding MemCtrlText, StringFormat='Mem Ctrl: {0}'}"/>
+                        <TextBlock Grid.Row="0" Grid.Column="3" Text="{Binding TempText, StringFormat='Temp: {0}'}"/>
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="{Binding PowerText, StringFormat='Power: {0}'}"/>
+                        <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding ClocksText}"/>
+                        <TextBlock Grid.Row="1" Grid.Column="2" Text="{Binding PcieThroughputText}"/>
+                        <TextBlock Grid.Row="1" Grid.Column="3" Text="{Binding FanText, StringFormat='Fan: {0}'}"/>
+                      </Grid>
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <!-- RAM & Processes -->
+            <Grid ColumnDefinitions="*,*">
+              <Border Grid.Column="0" Classes="panel" Margin="0,0,8,0">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="Memory (RAM)" Classes="section-title"/>
+                  <TextBlock Text="{Binding RamTotalText, StringFormat='Total: {0}'}"/>
+                  <TextBlock Text="{Binding RamUsedText, StringFormat='Used: {0}'}"/>
+                  <TextBlock Text="{Binding RamAvailableText, StringFormat='Available: {0}'}"/>
+                  <TextBlock Text="{Binding OllamaRamText, StringFormat='Ollama: {0}'}" Classes="muted"/>
+                </StackPanel>
+              </Border>
+
+              <Border Grid.Column="1" Classes="panel" Margin="0,0,8,0">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="Top CPU / Ollama Processes" Classes="section-title"/>
+                  <ItemsControl ItemsSource="{Binding CpuProcesses}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:ProcessRowDisplay">
+                        <Grid ColumnDefinitions="60,*,80,90">
+                          <TextBlock Grid.Column="0" Text="{Binding Pid}" FontFamily="Consolas" FontSize="11"/>
+                          <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                          <TextBlock Grid.Column="2" Text="{Binding CpuOrEngineText}" FontSize="11"/>
+                          <TextBlock Grid.Column="3" Text="{Binding MemoryOrVramText}" FontSize="11"/>
+                        </Grid>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+              </Border>
+            </Grid>
+          </StackPanel>
+
+          <!-- 5. HISTORY -->
+          <StackPanel IsVisible="{Binding IsHistoryVisible}" Spacing="12">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto">
+              <TextBlock Text="Inference History" FontSize="18" FontWeight="Bold"/>
+              <Button Grid.Column="1" Content="Export CSV" Command="{Binding ExportHistoryCsvCommand}" Margin="0,0,8,0"/>
+              <Button Grid.Column="2" Content="Export JSON" Command="{Binding ExportHistoryJsonCommand}" Margin="0,0,8,0"/>
+              <Button Grid.Column="3" Content="Clear" Command="{Binding ClearHistoryCommand}"/>
+            </Grid>
+            <TextBlock Text="{Binding ExportStatusText}" Classes="muted"/>
+
+            <Border Classes="panel">
+              <ItemsControl ItemsSource="{Binding HistoryRows}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:HistoryRowDisplay">
+                    <Border Padding="6" Margin="0,2" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}">
+                      <Grid ColumnDefinitions="70,140,85,75,70,70,95,95,75,85,*">
+                        <TextBlock Grid.Column="0" Text="{Binding RequestId}" FontFamily="Consolas" FontSize="11"/>
+                        <TextBlock Grid.Column="1" Text="{Binding ModelName}" FontWeight="SemiBold" FontSize="11"/>
+                        <TextBlock Grid.Column="2" Text="{Binding FinalState}" FontSize="11"/>
+                        <TextBlock Grid.Column="3" Text="{Binding StartedLocal}" FontSize="11"/>
+                        <TextBlock Grid.Column="4" Text="{Binding InputTokens}" FontSize="11"/>
+                        <TextBlock Grid.Column="5" Text="{Binding OutputTokens}" FontSize="11"/>
+                        <TextBlock Grid.Column="6" Text="{Binding AvgTokSec}" FontSize="11"/>
+                        <TextBlock Grid.Column="7" Text="{Binding PromptTokSec}" FontSize="11"/>
+                        <TextBlock Grid.Column="8" Text="{Binding TtftMs}" FontSize="11"/>
+                        <TextBlock Grid.Column="9" Text="{Binding TotalMs}" FontSize="11"/>
+                        <TextBlock Grid.Column="10" Text="{Binding ErrorText}" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </Border>
+          </StackPanel>
+
+          <!-- 6. SETTINGS -->
+          <StackPanel IsVisible="{Binding IsSettingsVisible}" Spacing="12">
+            <TextBlock Text="Settings" FontSize="18" FontWeight="Bold"/>
+            <Border Classes="panel">
+              <StackPanel Spacing="12" MaxWidth="620" HorizontalAlignment="Left">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="Sampling Interval (ms)" FontWeight="SemiBold"/>
+                  <ComboBox ItemsSource="{Binding AllowedIntervals}" SelectedItem="{Binding SelectedIntervalMs}" Width="180"/>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" Spacing="20">
+                  <CheckBox Content="Dark Mode" IsChecked="{Binding IsDarkTheme}"/>
+                  <CheckBox Content="Japanese UI (日本語)" IsChecked="{Binding IsJapanese}"/>
+                </StackPanel>
+
+                <StackPanel Spacing="4">
+                  <TextBlock Text="Custom Ollama Endpoint (blank = auto-discover)" FontWeight="SemiBold"/>
+                  <TextBox Text="{Binding CustomOllamaEndpoint}" Watermark="e.g. http://127.0.0.1:11434"/>
+                </StackPanel>
+
+                <StackPanel Spacing="4">
+                  <CheckBox Content="Enable Detailed Inference Proxy (opt-in localhost)" IsChecked="{Binding DetailedProxyEnabled}"/>
+                  <TextBox Text="{Binding ProxyListenUrl}"/>
+                  <TextBlock Text="{Binding ProxyStatusMessage}" Classes="muted"/>
+                </StackPanel>
+
+                <CheckBox Content="Sanitize usernames, local paths, and private IPs on export" IsChecked="{Binding SanitizeExports}"/>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+        </Panel>
+      </ScrollViewer>
+    </Grid>
+  </Grid>
+</Window>

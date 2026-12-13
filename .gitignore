@@ -1,0 +1,27 @@
+# .NET / Visual Studio / Rider
+bin/
+obj/
+out/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+.idea/
+TestResults/
+*.trx
+*.coverage
+
+# Build & Portable artifacts (except if explicitly tracked)
+dist/
+publish/
+
+# Local user settings / exports / logs
+*.log
+settings.json
+exports/
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
