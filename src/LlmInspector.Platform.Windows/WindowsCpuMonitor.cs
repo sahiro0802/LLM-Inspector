@@ -23,6 +23,8 @@ public sealed class WindowsCpuMonitor : ICpuMonitor
     private bool _countersInitialized;
 
     private readonly Dictionary<int, (TimeSpan TotalTime, DateTimeOffset SampleTime, string Name)> _prevProcessTimes = new();
+    private IReadOnlyList<CpuProcessUsage> _cachedProcesses = Array.Empty<CpuProcessUsage>();
+    private DateTimeOffset _lastProcessSampleUtc = DateTimeOffset.MinValue;
     private bool _disposed;
 
     public WindowsCpuMonitor()
@@ -92,7 +94,12 @@ public sealed class WindowsCpuMonitor : ICpuMonitor
         }
 
         MetricValue<double> tempMetric = SampleTemperature(now);
-        IReadOnlyList<CpuProcessUsage> processes = SampleProcesses(now);
+        if ((now - _lastProcessSampleUtc).TotalSeconds >= 3.0 || _cachedProcesses.Count == 0)
+        {
+            _cachedProcesses = SampleProcesses(now);
+            _lastProcessSampleUtc = now;
+        }
+        IReadOnlyList<CpuProcessUsage> processes = _cachedProcesses;
 
         var snapshot = new CpuSnapshot(
             now,

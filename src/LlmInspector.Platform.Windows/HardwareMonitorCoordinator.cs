@@ -133,7 +133,7 @@ public sealed class HardwareMonitorCoordinator : IHardwareMonitorCoordinator
         }
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        (MetricValue<double> appCpu, MetricValue<long> appRam) = SampleSelfProcess(now);
+        (MetricValue<double> appCpu, MetricValue<long> appRam, MetricValue<long> appPrivate) = SampleSelfProcess(now);
 
         var snapshot = new HardwareSnapshot(
             now,
@@ -141,16 +141,18 @@ public sealed class HardwareMonitorCoordinator : IHardwareMonitorCoordinator
             allGpus,
             await memTask,
             appCpu,
-            appRam);
+            appRam,
+            appPrivate);
 
         LatestSnapshot = snapshot;
         return snapshot;
     }
 
-    private (MetricValue<double> Cpu, MetricValue<long> Ram) SampleSelfProcess(DateTimeOffset now)
+    private (MetricValue<double> Cpu, MetricValue<long> Ram, MetricValue<long> Private) SampleSelfProcess(DateTimeOffset now)
     {
         using Process self = Process.GetCurrentProcess();
         long ws = self.WorkingSet64;
+        long priv = self.PrivateMemorySize64;
         TimeSpan cpuTime = self.TotalProcessorTime;
 
         MetricValue<double> cpuMetric;
@@ -176,7 +178,10 @@ public sealed class HardwareMonitorCoordinator : IHardwareMonitorCoordinator
         _prevAppCpuTime = cpuTime;
         _prevAppSampleTime = now;
 
-        return (cpuMetric, MetricValue<long>.Measured(ws, "Self Process.WorkingSet64", "B", "LLM Inspector", now));
+        return (
+            cpuMetric,
+            MetricValue<long>.Measured(ws, "Self Process.WorkingSet64", "B", "LLM Inspector", now),
+            MetricValue<long>.Measured(priv, "Self Process.PrivateMemorySize64", "B", "LLM Inspector", now));
     }
 
     public void Dispose()

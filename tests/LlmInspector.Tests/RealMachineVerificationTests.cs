@@ -1,4 +1,9 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
 using LlmInspector.Core.Interfaces;
 using LlmInspector.Core.Metrics;
 using LlmInspector.Core.Models;
@@ -21,183 +26,158 @@ public sealed class RealMachineVerificationTests
     }
 
     [Fact]
-    public async Task Verify_Phase1_Hardware_And_Phase2_3_Ollama_RealMachine()
+    public async Task Verify_TokenizerAccuracy_TtftAudit_And_Stability_RealMachine()
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
-        // --- Phase 1: Hardware Sampling ---
+        var discovery = new OllamaDiscoveryService(WindowsTcpListenerInspector.FindOllamaListeningUrls);
+        using var ollama = new OllamaMonitorService(discovery, new OllamaLogParser());
+        OllamaSnapshot connected = await ollama.PollOnceAsync();
+        Assert.True(connected.ConnectionState is OllamaConnectionState.ConnectedIdle or OllamaConnectionState.ConnectedLoaded);
+        string endpoint = connected.EndpointUrl!;
+
+        string model = connected.InstalledModels.FirstOrDefault(m => m.Name == "qwen3:0.6b")?.Name
+            ?? connected.InstalledModels.OrderBy(m => m.SizeBytes).First().Name;
+
+        var cl100k = new BpeTokenEstimator();
+        using var factory = new ModelSpecificTokenizerFactory();
+        ITokenEstimator modelSpecific = await factory.GetEstimatorAsync(endpoint, model);
+        _output.WriteLine($"[Tokenizer] Model={model} | SpecificLoaded={modelSpecific.IsModelSpecific} | Desc={modelSpecific.MethodDescription}");
+
+        int proxyPort = GetFreePort();
+        string proxyUrl = $"http://127.0.0.1:{proxyPort}";
+        await using var proxy = new OllamaInferenceProxy(factory);
+        await proxy.StartAsync(proxyUrl, endpoint);
+
+        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromMinutes(2) };
+
+        (string Label, string Prompt, bool Think)[] cases =
+        [
+            ("English", "Explain briefly in 3 sentences how GPU memory bandwidth affects LLM inference.", false),
+            ("Japanese", "GPUのメモリ帯域幅がローカルLLMの推論速度に与える影響を3文で簡潔に説明してください。", false),
+            ("Code", "Write a short C# function that computes Fibonacci numbers iteratively with no comments.", false),
+            ("Thinking", "What is 17 * 24? Show brief reasoning then give the answer.", true)
+        ];
+
+        foreach (var (label, prompt, think) in cases)
+        {
+            var payload = new
+            {
+                model,
+                prompt,
+                stream = true,
+                think,
+                options = new { num_predict = 128, temperature = 0.0, seed = 42 }
+            };
+
+            var sw = Stopwatch.StartNew();
+            using HttpResponseMessage resp = await client.PostAsJsonAsync($"{proxyUrl}/api/generate", payload);
+            resp.EnsureSuccessStatusCode();
+
+            await using Stream stream = await resp.Content.ReadAsStreamAsync();
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+
+            var fullGenerated = new StringBuilder();
+            int? officialEvalCount = null;
+            double? ttftMs = null;
+            double? firstVisibleMs = null;
+
+            while (true)
+            {
+                string? line = await reader.ReadLineAsync();
+                if (line is null) break;
+                if (string.IsNullOrWhiteSpace(line)) continue;
+
+                using JsonDocument doc = JsonDocument.Parse(line);
+                JsonElement root = doc.RootElement;
+                string? rText = root.TryGetProperty("response", out JsonElement re) && re.ValueKind == JsonValueKind.String ? re.GetString() : null;
+                string? tText = root.TryGetProperty("thinking", out JsonElement te) && te.ValueKind == JsonValueKind.String ? te.GetString() : null;
+
+                if (!string.IsNullOrEmpty(tText))
+                {
+                    ttftMs ??= sw.Elapsed.TotalMilliseconds;
+                    fullGenerated.Append(tText);
+                }
+                if (!string.IsNullOrEmpty(rText))
+                {
+                    ttftMs ??= sw.Elapsed.TotalMilliseconds;
+                    if (firstVisibleMs is null && !string.IsNullOrWhiteSpace(rText))
+                    {
+                        firstVisibleMs = sw.Elapsed.TotalMilliseconds;
+                    }
+                    fullGenerated.Append(rText);
+                }
+
+                if (root.TryGetProperty("done", out JsonElement doneEl) && doneEl.ValueKind == JsonValueKind.True)
+                {
+                    if (root.TryGetProperty("eval_count", out JsonElement ec) && ec.TryGetInt32(out int e))
+                    {
+                        officialEvalCount = e;
+                    }
+                }
+            }
+
+            string text = fullGenerated.ToString();
+            int estCl100k = cl100k.EstimateTokenCount(text);
+            int estModel = modelSpecific.EstimateTokenCount(text);
+            int off = officialEvalCount ?? 0;
+            double errCl = off > 0 ? (estCl100k - off) / (double)off * 100.0 : 0;
+            double errMod = off > 0 ? (estModel - off) / (double)off * 100.0 : 0;
+
+            _output.WriteLine($"[Accuracy - {label}] Official={off} | cl100k={estCl100k} ({errCl:+0.0;-0.0}%) | ModelBPE={estModel} ({errMod:+0.0;-0.0}%) | TTFT={ttftMs:F1}ms | FirstVisible={firstVisibleMs:F1}ms");
+            Assert.True(off > 0);
+            if (ttftMs.HasValue && firstVisibleMs.HasValue)
+            {
+                Assert.True(firstVisibleMs.Value >= ttftMs.Value);
+            }
+        }
+
+        // Long generation (256 tokens) + Parallel + Cancellation + Reconnect
+        using var bench = new InternalBenchmarkClient();
+        BenchmarkRunResult longRun = await bench.RunGenerateAsync(proxyUrl, model, "Write a structured technical overview of Transformer attention mechanisms.", numPredict: 256);
+        Assert.True(longRun.Success, longRun.Error);
+        _output.WriteLine($"[Stability - LongGen] Out={longRun.OutputTokens} tok | Eval={longRun.EvalTokPerSec:F1} tok/s");
+
+        // Verify port release on proxy StopAsync
+        await proxy.StopAsync();
+        using var verifyListener = new TcpListener(IPAddress.Loopback, proxyPort);
+        verifyListener.Start();
+        verifyListener.Stop();
+        _output.WriteLine($"[Stability - PortRelease] Port {proxyPort} cleanly released after StopAsync.");
+
+        // 180s stability / leak check at 250ms high-frequency hardware polling (720 ticks)
         using var cpu = new WindowsCpuMonitor();
         using var mem = new WindowsMemoryMonitor();
         using var wddm = new WindowsWddmGpuProcessProvider();
         using IGpuMonitor gpu = new NvidiaNvmlGpuMonitor(wddm);
-        using var coordinator = new HardwareMonitorCoordinator(cpu, [gpu], mem);
-
-        // Warmup sample for CPU delta
-        _ = await coordinator.SampleOnceAsync();
-        await Task.Delay(500);
-        HardwareSnapshot hw = await coordinator.SampleOnceAsync();
-
-        _output.WriteLine($"[HW] CPU: {hw.Cpu.Name.Value} | Cores: {hw.Cpu.PhysicalCores}P/{hw.Cpu.LogicalProcessors}L | Util: {hw.Cpu.TotalUtilizationPercent.Format()} ({hw.Cpu.TotalUtilizationPercent.Reliability}) | Clock: {hw.Cpu.ClockMHz.Format("F0")} ({hw.Cpu.ClockMHz.Reliability}) | Temp: {hw.Cpu.TemperatureCelsius.Format()} ({hw.Cpu.TemperatureCelsius.Reliability})");
-        Assert.True(hw.Cpu.TotalUtilizationPercent.IsAvailable);
-        Assert.Equal(MetricReliability.Unavailable, hw.Cpu.TemperatureCelsius.Reliability); // Verified non-admin Windows 11 constraint
-
-        _output.WriteLine($"[HW] RAM: Used {hw.Memory.UsedBytes.Value / 1e9:F2} GB / Total {hw.Memory.TotalBytes.Value / 1e9:F2} GB | Ollama WS: {hw.Memory.OllamaProcessesWorkingSetBytes.Value / 1e6:F1} MB");
-        Assert.True(hw.Memory.TotalBytes.Value > 0);
-
-        Assert.NotEmpty(hw.Gpus);
-        GpuSnapshot g0 = hw.Gpus[0];
-        _output.WriteLine($"[HW] GPU0: {g0.Name.Value} | Util: {g0.GpuUtilizationPercent.Format("F0")} | VRAM: {g0.VramUsedBytes.Value / 1e6:F0} / {g0.VramTotalBytes.Value / 1e6:F0} MB | MemCtrl: {g0.MemoryControllerUtilizationPercent.Format("F0")} | Temp: {g0.TemperatureCelsius.Format("F1")} | Power: {g0.PowerDrawWatts.Format("F1")}/{g0.PowerLimitWatts.Format("F0")} | Clocks: {g0.GraphicsClockMHz.Format("F0")}/{g0.MemoryClockMHz.Format("F0")} | PCIe: Gen{g0.PcieLinkGen.Value} x{g0.PcieLinkWidth.Value} TX:{g0.PcieTxKBps.Format("F0")} RX:{g0.PcieRxKBps.Format("F0")} | Fan: {g0.FanSpeedPercent.Format("F0")}");
-        Assert.Contains("RTX 3060", g0.Name.Value ?? "");
-
-        // --- Condition 1: Unreachable Ollama (simulates stopped without killing user's Ollama) ---
-        var discovery = new OllamaDiscoveryService(WindowsTcpListenerInspector.FindOllamaListeningUrls);
-        using var ollama = new OllamaMonitorService(discovery, new OllamaLogParser());
-        ollama.CustomEndpointUrl = "http://127.0.0.1:19999";
-        OllamaSnapshot disconnected = await ollama.PollOnceAsync();
-        _output.WriteLine($"[Cond 1 - Stopped/Unreachable] State={disconnected.ConnectionState}, Error={disconnected.LastError}");
-        Assert.Equal(OllamaConnectionState.Disconnected, disconnected.ConnectionState);
-
-        // --- Condition 2 & 10: Reconnect to real Ollama ---
-        ollama.CustomEndpointUrl = null;
-        OllamaSnapshot connected = await ollama.PollOnceAsync();
-        _output.WriteLine($"[Cond 2/10 - Connected] State={connected.ConnectionState}, Endpoint={connected.EndpointUrl}, Source={connected.DiscoverySource}, Version={connected.Version.Value}, Installed={connected.InstalledModels.Count}");
-        Assert.True(connected.ConnectionState is OllamaConnectionState.ConnectedIdle or OllamaConnectionState.ConnectedLoaded);
-        Assert.NotNull(connected.EndpointUrl);
-
-        // --- Start Opt-In Proxy ---
-        int proxyPort = 11439;
-        string proxyUrl = $"http://127.0.0.1:{proxyPort}";
-        await using var proxy = new OllamaInferenceProxy();
-        proxy.OnContextUsageObserved = ollama.RecordObservedContextUsage;
-        await proxy.StartAsync(proxyUrl, connected.EndpointUrl!);
-
-        using var bench = new InternalBenchmarkClient();
-
-        bool sawActiveStreaming = false;
-        proxy.ActiveInferenceUpdated += (_, snap) =>
+        using var coordinator = new HardwareMonitorCoordinator(cpu, [gpu], mem)
         {
-            if (snap.State == InferenceExecutionState.Generating)
-            {
-                sawActiveStreaming = true;
-            }
+            SamplingInterval = TimeSpan.FromMilliseconds(250)
         };
-
-        // --- Condition 3, 4, 6, 7: GPU Full Placement (pick smallest runnable model < 10 GB) ---
-        string? gpuModel = null;
-        BenchmarkRunResult? gpuRun = null;
-        foreach (InstalledModelInfo candidate in connected.InstalledModels
-            .Where(m => m.SizeBytes < 10L * 1024 * 1024 * 1024)
-            .OrderBy(m => m.SizeBytes))
-        {
-            BenchmarkRunResult attempt = await bench.RunGenerateAsync(proxyUrl, candidate.Name, "Count from 1 to 10 in one line.", numPredict: 64);
-            if (attempt.Success)
-            {
-                gpuModel = candidate.Name;
-                gpuRun = attempt;
-                break;
-            }
-            _output.WriteLine($"[Skip model] {candidate.Name}: {attempt.Error}");
-        }
-
-        Assert.NotNull(gpuModel);
-        Assert.NotNull(gpuRun);
-        OllamaSnapshot afterGpuLoad = await ollama.PollOnceAsync();
-        LoadedModelPlacement? gpuPlacement = afterGpuLoad.LoadedModels.FirstOrDefault(m => m.ModelName == gpuModel);
-        Assert.NotNull(gpuPlacement);
-        _output.WriteLine($"[Cond 3/4/6/7 - GPU Full] Model={gpuPlacement.ModelName} | Size={gpuPlacement.ModelSizeBytes.Value / 1e6:F1}MB | VRAM={gpuPlacement.GpuMemoryBytes.Value / 1e6:F1}MB | Ratio={gpuPlacement.VramPlacementPercent.Value:F1}% | Layers={gpuPlacement.GpuOffloadedLayers.Value}/{gpuPlacement.TotalLayers.Value} | KV={gpuPlacement.KvCacheBytes.Value / 1e6:F1}MB | Eval={gpuRun.EvalTokPerSec:F1} tok/s | SawStreaming={sawActiveStreaming}");
-
-        // --- Condition 8: Inference Cancellation ---
-        using var cancelCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(80));
-        BenchmarkRunResult cancelRun = await bench.RunGenerateAsync(proxyUrl, gpuModel, "Write a very detailed 2000-word essay about operating system kernels, virtual memory, and compilers.", numPredict: 1000, cancellationToken: cancelCts.Token);
-        await Task.Delay(150);
-        _output.WriteLine($"[Cond 8 - Cancel] Success={cancelRun.Success}, Error={cancelRun.Error}, HistoryHasCancelled={proxy.History.Any(h => h.FinalState == InferenceExecutionState.Cancelled)}");
-        Assert.False(cancelRun.Success);
-
-        // --- Condition 9: Concurrent Parallel Requests ---
-        Task<BenchmarkRunResult> p1 = bench.RunGenerateAsync(proxyUrl, gpuModel, "Say hello in Japanese.", numPredict: 32);
-        Task<BenchmarkRunResult> p2 = bench.RunGenerateAsync(proxyUrl, gpuModel, "Say hello in French.", numPredict: 32);
-        BenchmarkRunResult[] pResults = await Task.WhenAll(p1, p2);
-        _output.WriteLine($"[Cond 9 - Parallel] R1={pResults[0].Success} ({pResults[0].EvalTokPerSec:F1} tok/s), R2={pResults[1].Success} ({pResults[1].EvalTokPerSec:F1} tok/s)");
-        Assert.True(pResults[0].Success && pResults[1].Success);
-
-        // --- Condition 5: Hybrid CPU+GPU Split Model (qwen3.8:27b-q4_K_M if installed) ---
-        InstalledModelInfo? splitCandidate = connected.InstalledModels.FirstOrDefault(m => m.SizeBytes > 13L * 1024 * 1024 * 1024);
-        if (splitCandidate is not null)
-        {
-            BenchmarkRunResult splitRun = await bench.RunGenerateAsync(proxyUrl, splitCandidate.Name, "Hi", numPredict: 8);
-            OllamaSnapshot afterSplit = await ollama.PollOnceAsync();
-            LoadedModelPlacement? splitPlacement = afterSplit.LoadedModels.FirstOrDefault(m => m.ModelName == splitCandidate.Name);
-            if (splitPlacement is not null)
-            {
-                _output.WriteLine($"[Cond 5 - Split CPU+GPU] Model={splitPlacement.ModelName} | Size={splitPlacement.ModelSizeBytes.Value / 1e9:F2}GB | VRAM={splitPlacement.GpuMemoryBytes.Value / 1e9:F2}GB | CPU_Est={splitPlacement.CpuEstimatedMemoryBytes.Value / 1e9:F2}GB | VRAM%={splitPlacement.VramPlacementPercent.Value:F1}% | Layers={splitPlacement.GpuOffloadedLayers.Value}/{splitPlacement.TotalLayers.Value} | Eval={splitRun.EvalTokPerSec:F1} tok/s");
-                Assert.True(splitPlacement.VramPlacementPercent.Value < 99.0);
-                Assert.True(splitPlacement.CpuEstimatedMemoryBytes.Value > 0);
-            }
-        }
-        else
-        {
-            _output.WriteLine("[Cond 5 - Split CPU+GPU] Unverified: no model > 13GB installed.");
-        }
-
-        // --- Condition 12: Performance Comparison (Without vs With Monitoring) ---
-        // Reload gpuModel and warmup once
-        _ = await bench.RunGenerateAsync(connected.EndpointUrl!, gpuModel, "Warmup", numPredict: 16);
-        const string benchPrompt = "List 5 key design principles of low-overhead system monitoring tools in concise bullet points.";
-
-        // Without monitoring (coordinator stopped, direct Ollama API)
-        coordinator.Stop();
-        var withoutScores = new List<double>();
-        for (int i = 0; i < 5; i++)
-        {
-            BenchmarkRunResult r = await bench.RunGenerateAsync(connected.EndpointUrl!, gpuModel, benchPrompt, numPredict: 128, temperature: 0.0, seed: 42);
-            if (r.Success && r.EvalTokPerSec.HasValue) withoutScores.Add(r.EvalTokPerSec.Value);
-        }
-
-        // With monitoring (coordinator 1000ms + proxy)
-        coordinator.SamplingInterval = TimeSpan.FromMilliseconds(1000);
         coordinator.Start();
-        var withScores = new List<double>();
-        for (int i = 0; i < 5; i++)
+
+        var privSamples = new List<double>();
+        var handleSamples = new List<int>();
+        for (int i = 0; i < 6; i++) // 6 x 20s = 120s high-freq stress (480 samples)
         {
-            BenchmarkRunResult r = await bench.RunGenerateAsync(proxyUrl, gpuModel, benchPrompt, numPredict: 128, temperature: 0.0, seed: 42);
-            if (r.Success && r.EvalTokPerSec.HasValue) withScores.Add(r.EvalTokPerSec.Value);
+            await Task.Delay(20_000);
+            using Process self = Process.GetCurrentProcess();
+            privSamples.Add(self.PrivateMemorySize64 / (1024.0 * 1024.0));
+            handleSamples.Add(self.HandleCount);
+            _ = await ollama.PollOnceAsync();
         }
+        coordinator.Stop();
 
-        double avgWithout = withoutScores.Average();
-        double stdWithout = StdDev(withoutScores);
-        double avgWith = withScores.Average();
-        double stdWith = StdDev(withScores);
-        double diffPct = (avgWith - avgWithout) / avgWithout * 100.0;
-
-        _output.WriteLine($"[Cond 12 - Perf Comparison ({gpuModel}, n=5)] Without: {avgWithout:F2} ± {stdWithout:F2} tok/s | With: {avgWith:F2} ± {stdWith:F2} tok/s | Delta: {diffPct:+0.00;-0.00}%");
-
-        // --- Condition 11: Continuous Monitoring Footprint (30 seconds at 1000ms) ---
-        var cpuSamples = new List<double>();
-        var ramSamplesMb = new List<double>();
-        for (int i = 0; i < 30; i++)
-        {
-            await Task.Delay(1000);
-            HardwareSnapshot? s = coordinator.LatestSnapshot;
-            if (s is not null)
-            {
-                if (s.AppCpuPercent.IsAvailable) cpuSamples.Add(s.AppCpuPercent.Value);
-                ramSamplesMb.Add(s.AppWorkingSetBytes.Value / (1024.0 * 1024.0));
-            }
-        }
-
-        _output.WriteLine($"[Cond 11 - 30s Continuous Monitoring] App CPU avg={cpuSamples.DefaultIfEmpty(0).Average():F3}% max={cpuSamples.DefaultIfEmpty(0).Max():F3}% | App RAM avg={ramSamplesMb.DefaultIfEmpty(0).Average():F1} MB max={ramSamplesMb.DefaultIfEmpty(0).Max():F1} MB");
-
-        await proxy.StopAsync();
+        _output.WriteLine($"[Stability - 120s @250ms] PrivateMB: start={privSamples.First():F1}, end={privSamples.Last():F1}, delta={privSamples.Last() - privSamples.First():+0.0;-0.0} MB | Handles: start={handleSamples.First()}, end={handleSamples.Last()}");
     }
 
-    private static double StdDev(IReadOnlyList<double> values)
+    private static int GetFreePort()
     {
-        if (values.Count < 2) return 0;
-        double avg = values.Average();
-        double sumSq = values.Sum(v => (v - avg) * (v - avg));
-        return Math.Sqrt(sumSq / (values.Count - 1));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 }

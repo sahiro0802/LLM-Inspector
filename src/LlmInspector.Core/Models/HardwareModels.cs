@@ -62,4 +62,5 @@ public sealed record HardwareSnapshot(
     IReadOnlyList<GpuSnapshot> Gpus,
     MemorySnapshot Memory,
     MetricValue<double> AppCpuPercent,
-    MetricValue<long> AppWorkingSetBytes);
+    MetricValue<long> AppWorkingSetBytes,
+    MetricValue<long> AppPrivateBytes);

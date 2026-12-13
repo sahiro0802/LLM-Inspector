@@ -21,6 +21,6 @@ LLM Inspector explicitly separates three commonly confused metrics:
 ## Tokenization & Streaming Speed
 
 - Stream chunk counts are **never** treated as token counts.
-- While a response is streaming through the opt-in proxy, accumulated text is tokenized with `Microsoft.ML.Tokenizers` (`cl100k_base`) to produce an `Estimated` token count and 1-second sliding-window `tok/s`.
+- While a response is streaming through the opt-in proxy, `ModelSpecificTokenizerFactory` attempts to load the model's own GGUF BPE vocabulary and merge table via `/api/show` (`verbose: true`), falling back to lazy `Microsoft.ML.Tokenizers` (`cl100k_base`) only when BPE merges are unavailable.
 - When Ollama emits `"done": true`, official `prompt_eval_count`, `eval_count`, `prompt_eval_duration`, `eval_duration`, `load_duration`, and `total_duration` replace intermediate estimates as `Measured` / `Derived`.
-- **TTFT** measures time to the first token chunk; **Time to First Visible Answer** excludes `thinking`-only chunks until non-empty `response` / `content` arrives.
+- **TTFT** measures time to the first token chunk (`thinking` or visible); **Time to First Visible Answer** excludes `thinking`-only chunks until non-whitespace `response` / `content` arrives.

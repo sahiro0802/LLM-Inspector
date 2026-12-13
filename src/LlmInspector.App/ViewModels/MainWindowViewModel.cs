@@ -122,8 +122,43 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _navHardwareLabel = "ハードウェア (Hardware)";
     [ObservableProperty] private string _navHistoryLabel = "履歴 (History)";
     [ObservableProperty] private string _navSettingsLabel = "設定 (Settings)";
+    [ObservableProperty] private string _btnStartPauseLabel = "開始 / 一時停止";
+    [ObservableProperty] private string _btnRefreshLabel = "更新";
+    [ObservableProperty] private string _btnRunTestLabel = "テスト実行";
+    [ObservableProperty] private string _btnCancelLabel = "キャンセル";
+    [ObservableProperty] private string _btnExportCsvLabel = "CSV 出力";
+    [ObservableProperty] private string _btnExportJsonLabel = "JSON 出力";
+    [ObservableProperty] private string _btnClearLabel = "クリア";
+    [ObservableProperty] private string _overviewTitleLabel = "概要 (Overview)";
+    [ObservableProperty] private string _overviewChartTitleLabel = "";
+    [ObservableProperty] private string _overviewOllamaSectionLabel = "";
+    [ObservableProperty] private string _overviewNoModelsLabel = "";
+    [ObservableProperty] private string _inferenceTitleLabel = "";
     [ObservableProperty] private string _inferenceNoticeText = "";
+    [ObservableProperty] private string _inferenceEnableProxyLabel = "";
+    [ObservableProperty] private string _inferenceChartTitleLabel = "";
+    [ObservableProperty] private string _inferenceActiveTitleLabel = "";
+    [ObservableProperty] private string _inferenceNoActiveLabel = "";
+    [ObservableProperty] private string _inferenceTestClientLabel = "";
+    [ObservableProperty] private string _placementTitleLabel = "";
     [ObservableProperty] private string _placementNoteText = "";
+    [ObservableProperty] private string _placementEmptyLabel = "";
+    [ObservableProperty] private string _hardwareTitleLabel = "";
+    [ObservableProperty] private string _hardwareRamSectionLabel = "";
+    [ObservableProperty] private string _hardwareProcessesSectionLabel = "";
+    [ObservableProperty] private string _historyTitleLabel = "";
+    [ObservableProperty] private string _historyEmptyLabel = "";
+    [ObservableProperty] private string _settingsTitleLabel = "";
+    [ObservableProperty] private string _settingsIntervalLabel = "";
+    [ObservableProperty] private string _settingsDarkModeLabel = "";
+    [ObservableProperty] private string _settingsJapaneseUiLabel = "";
+    [ObservableProperty] private string _settingsOllamaEndpointLabel = "";
+    [ObservableProperty] private string _settingsProxyEnableLabel = "";
+    [ObservableProperty] private string _settingsSanitizeExportLabel = "";
+
+    public bool HasNoLoadedModels => LoadedModels.Count == 0;
+    public bool HasNoActiveRequests => ActiveRequests.Count == 0;
+    public bool HasNoHistory => HistoryRows.Count == 0;
 
     public ObservableCollection<string> CoreUtilizationLabels { get; } = new();
     public ObservableCollection<GpuCardDisplay> GpuCards { get; } = new();
@@ -172,6 +207,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _ollamaMonitor.SnapshotUpdated += OnOllamaSnapshotUpdated;
         _proxyService.ActiveInferenceUpdated += OnActiveInferenceUpdated;
         _proxyService.InferenceCompleted += OnInferenceCompleted;
+
+        LoadedModels.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasNoLoadedModels));
+        ActiveRequests.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasNoActiveRequests));
+        HistoryRows.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasNoHistory));
 
         ApplyTheme();
         RefreshLocalizedStrings();
@@ -527,7 +566,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         // CPU
         CpuName = hw.Cpu.Name.Value ?? "CPU";
         CpuCoresText = $"{hw.Cpu.PhysicalCores} Cores / {hw.Cpu.LogicalProcessors} Logical";
-        double cpuVal = hw.Cpu.TotalUtilizationPercent.IsAvailable ? hw.Cpu.TotalUtilizationPercent.Value : 0;
+        double cpuVal = hw.Cpu.TotalUtilizationPercent.IsAvailable ? hw.Cpu.TotalUtilizationPercent.Value : double.NaN;
         CpuHeadline = hw.Cpu.TotalUtilizationPercent.IsAvailable ? $"{cpuVal:F1} %" : "Unavailable";
         CpuSubtext = $"{CpuCoresText} | {MetricFormatHelpers.FormatMetricDouble(hw.Cpu.ClockMHz, "F0")}";
         CpuTag = hw.Cpu.TotalUtilizationPercent.Reliability.ToShortTag();
@@ -560,12 +599,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         // GPU
         GpuCards.Clear();
-        double primaryGpuUtil = 0;
-        double primaryVramPct = 0;
+        double primaryGpuUtil = double.NaN;
+        double primaryVramPct = double.NaN;
         if (hw.Gpus.Count > 0)
         {
             GpuSnapshot primary = hw.Gpus[0];
-            primaryGpuUtil = primary.GpuUtilizationPercent.IsAvailable ? primary.GpuUtilizationPercent.Value : 0;
+            primaryGpuUtil = primary.GpuUtilizationPercent.IsAvailable ? primary.GpuUtilizationPercent.Value : double.NaN;
             GpuHeadline = primary.GpuUtilizationPercent.IsAvailable ? $"{primaryGpuUtil:F0} %" : "Unavailable";
             GpuSubtext = $"{primary.Name.Value} | {MetricFormatHelpers.FormatMetricDouble(primary.TemperatureCelsius, "F0")} | {MetricFormatHelpers.FormatMetricDouble(primary.PowerDrawWatts, "F1")}";
             GpuTag = primary.GpuUtilizationPercent.Reliability.ToShortTag();
@@ -643,7 +682,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         if (_proxyService.ActiveRequests.Count == 0)
         {
-            _tokPerSecHistory.Add(0);
+            _tokPerSecHistory.Add(_proxyService.IsRunning ? 0.0 : double.NaN);
         }
 
         UpdateCharts();
@@ -699,7 +738,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         double[] cpuArr = _cpuHistory.ToArray();
         double[] gpuArr = _gpuHistory.ToArray();
         double[] tokArr = _tokPerSecHistory.ToArray();
-        double maxTok = Math.Max(20.0, tokArr.Length > 0 ? tokArr.Max() * 1.15 : 20.0);
+        double maxTokObserved = tokArr.Where(v => !double.IsNaN(v) && !double.IsInfinity(v)).DefaultIfEmpty(0).Max();
+        double maxTok = Math.Max(20.0, maxTokObserved * 1.15);
 
         OverviewComparisonSeries =
         [
@@ -735,8 +775,39 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         NavHardwareLabel = _loc["Nav.Hardware"];
         NavHistoryLabel = _loc["Nav.History"];
         NavSettingsLabel = _loc["Nav.Settings"];
+        BtnStartPauseLabel = _loc["Btn.StartPause"];
+        BtnRefreshLabel = _loc["Btn.Refresh"];
+        BtnRunTestLabel = _loc["Btn.RunTest"];
+        BtnCancelLabel = _loc["Btn.Cancel"];
+        BtnExportCsvLabel = _loc["Btn.ExportCsv"];
+        BtnExportJsonLabel = _loc["Btn.ExportJson"];
+        BtnClearLabel = _loc["Btn.Clear"];
+        OverviewTitleLabel = _loc["Overview.Title"];
+        OverviewChartTitleLabel = _loc["Overview.ChartTitle"];
+        OverviewOllamaSectionLabel = _loc["Overview.OllamaSection"];
+        OverviewNoModelsLabel = _loc["Overview.NoModels"];
+        InferenceTitleLabel = _loc["Inference.Title"];
         InferenceNoticeText = _loc["Inference.ModeNotice"];
+        InferenceEnableProxyLabel = _loc["Inference.EnableProxy"];
+        InferenceChartTitleLabel = _loc["Inference.ChartTitle"];
+        InferenceActiveTitleLabel = _loc["Inference.ActiveTitle"];
+        InferenceNoActiveLabel = _loc["Inference.NoActive"];
+        InferenceTestClientLabel = _loc["Inference.TestClient"];
+        PlacementTitleLabel = _loc["Placement.Title"];
         PlacementNoteText = _loc["Placement.Note"];
+        PlacementEmptyLabel = _loc["Placement.Empty"];
+        HardwareTitleLabel = _loc["Hardware.Title"];
+        HardwareRamSectionLabel = _loc["Hardware.RamSection"];
+        HardwareProcessesSectionLabel = _loc["Hardware.ProcessesSection"];
+        HistoryTitleLabel = _loc["History.Title"];
+        HistoryEmptyLabel = _loc["History.Empty"];
+        SettingsTitleLabel = _loc["Settings.Title"];
+        SettingsIntervalLabel = _loc["Settings.Interval"];
+        SettingsDarkModeLabel = _loc["Settings.DarkMode"];
+        SettingsJapaneseUiLabel = _loc["Settings.JapaneseUi"];
+        SettingsOllamaEndpointLabel = _loc["Settings.OllamaEndpoint"];
+        SettingsProxyEnableLabel = _loc["Settings.ProxyEnable"];
+        SettingsSanitizeExportLabel = _loc["Settings.SanitizeExport"];
         RefreshStatusBadges();
     }
 

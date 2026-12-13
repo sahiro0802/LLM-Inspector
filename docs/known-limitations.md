@@ -1,4 +1,4 @@
-# Known Limitations (v0.1.0-alpha.1)
+# Known Limitations (v0.1.0-alpha.2)
 
 1. **CPU Temperature on Windows 11 (Non-Admin)**:
    - Without administrator privileges or a kernel-mode ring-0 driver, Windows `MSAcpi_ThermalZoneTemperature` and `Thermal Zone Information` counters are unsupported on most desktop motherboards (e.g., AMD Ryzen systems). LLM Inspector intentionally reports CPU Temperature as `Unavailable` rather than requiring elevation or bundling unsigned kernel drivers.

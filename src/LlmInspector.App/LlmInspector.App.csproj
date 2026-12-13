@@ -7,9 +7,6 @@
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
   </PropertyGroup>
   <ItemGroup>
-    <FrameworkReference Include="Microsoft.AspNetCore.App" />
-  </ItemGroup>
-  <ItemGroup>
     <ProjectReference Include="..\LlmInspector.Core\LlmInspector.Core.csproj" />
     <ProjectReference Include="..\LlmInspector.Platform.Windows\LlmInspector.Platform.Windows.csproj" />
     <ProjectReference Include="..\LlmInspector.Gpu.Nvidia\LlmInspector.Gpu.Nvidia.csproj" />

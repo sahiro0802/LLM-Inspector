@@ -103,15 +103,24 @@ public sealed class TimeSeriesChartControl : Control
             var geometry = new StreamGeometry();
             using (StreamGeometryContext ctx = geometry.Open())
             {
+                bool penDown = false;
                 for (int i = 0; i < count; i++)
                 {
-                    double v = Math.Clamp(series.Values[startIdx + i], 0.0, maxVal);
+                    double raw = series.Values[startIdx + i];
+                    if (double.IsNaN(raw) || double.IsInfinity(raw))
+                    {
+                        penDown = false;
+                        continue;
+                    }
+
+                    double v = Math.Clamp(raw, 0.0, maxVal);
                     double x = (xOffset + i) * stepX;
                     double y = bounds.Height - (v / maxVal) * (bounds.Height - 4) - 2;
                     var pt = new Point(x, y);
-                    if (i == 0)
+                    if (!penDown)
                     {
                         ctx.BeginFigure(pt, false);
+                        penDown = true;
                     }
                     else
                     {

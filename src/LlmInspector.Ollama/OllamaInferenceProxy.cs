@@ -1,28 +1,31 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Net.Http.Headers;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using LlmInspector.Core.Collections;
 using LlmInspector.Core.Interfaces;
 using LlmInspector.Core.Metrics;
 using LlmInspector.Core.Models;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Logging;
 
 namespace LlmInspector.Ollama;
 
 public sealed class OllamaInferenceProxy : IInferenceProxyService
 {
-    private readonly ITokenEstimator _tokenEstimator;
+    private const long MaxRequestBodyBytes = 32L * 1024 * 1024;
+    private const int MaxConcurrentRequests = 32;
+
+    private readonly ITokenEstimatorFactory _tokenizerFactory;
     private readonly ConcurrentDictionary<string, InferenceTelemetrySnapshot> _activeRequests = new();
     private readonly RingBuffer<InferenceHistoryEntry> _history = new(500);
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+    private readonly SemaphoreSlim _concurrencyGate = new(MaxConcurrentRequests, MaxConcurrentRequests);
 
-    private WebApplication? _app;
+    private HttpListener? _listener;
     private HttpClient? _upstreamClient;
+    private CancellationTokenSource? _acceptCts;
+    private Task? _acceptLoopTask;
+    private int _listenPort;
     private bool _disposed;
 
     public event EventHandler<InferenceTelemetrySnapshot>? ActiveInferenceUpdated;
@@ -36,9 +39,9 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
     public IReadOnlyList<InferenceTelemetrySnapshot> ActiveRequests => _activeRequests.Values.OrderByDescending(r => r.StartedAtUtc).ToList();
     public IReadOnlyList<InferenceHistoryEntry> History => _history.ToArray().Reverse().ToList();
 
-    public OllamaInferenceProxy(ITokenEstimator? tokenEstimator = null)
+    public OllamaInferenceProxy(ITokenEstimatorFactory? tokenizerFactory = null)
     {
-        _tokenEstimator = tokenEstimator ?? new BpeTokenEstimator();
+        _tokenizerFactory = tokenizerFactory ?? new ModelSpecificTokenizerFactory();
     }
 
     public async Task StartAsync(string listenUrl, string upstreamUrl, CancellationToken cancellationToken = default)
@@ -52,23 +55,28 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                 await StopInternalAsync();
             }
 
-            ListenUrl = listenUrl.TrimEnd('/');
+            (string normalizedListen, int port) = ValidateAndNormalizeLoopbackUrl(listenUrl);
+            _listenPort = port;
+            ListenUrl = normalizedListen;
             UpstreamUrl = upstreamUrl.TrimEnd('/');
 
-            _upstreamClient = new HttpClient(new SocketsHttpHandler { UseProxy = false })
+            _upstreamClient = new HttpClient(new SocketsHttpHandler
+            {
+                UseProxy = false,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+            })
             {
                 Timeout = Timeout.InfiniteTimeSpan
             };
 
-            WebApplicationBuilder builder = WebApplication.CreateBuilder();
-            builder.Logging.ClearProviders();
-            builder.WebHost.UseUrls(ListenUrl);
+            var listener = new HttpListener();
+            listener.Prefixes.Add($"{normalizedListen}/");
+            listener.Start();
 
-            WebApplication app = builder.Build();
-            app.Map("/{**catchAll}", HandleProxyRequestAsync);
-
-            await app.StartAsync(cancellationToken);
-            _app = app;
+            _listener = listener;
+            _acceptCts = new CancellationTokenSource();
+            CancellationToken ct = _acceptCts.Token;
+            _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, ct), ct);
             IsRunning = true;
         }
         finally
@@ -92,37 +100,168 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
 
     public void ClearHistory() => _history.Clear();
 
+    public static (string NormalizedUrl, int Port) ValidateAndNormalizeLoopbackUrl(string listenUrl)
+    {
+        if (string.IsNullOrWhiteSpace(listenUrl))
+        {
+            throw new InvalidOperationException("Listen URL cannot be empty.");
+        }
+
+        if (!Uri.TryCreate(listenUrl.Trim().TrimEnd('/'), UriKind.Absolute, out Uri? uri))
+        {
+            throw new InvalidOperationException($"Invalid Listen URL: {listenUrl}");
+        }
+
+        if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("Only http:// loopback binding is supported for the local proxy.");
+        }
+
+        string host = uri.Host;
+        bool isLoopback = host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                       || host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+
+        if (!isLoopback)
+        {
+            throw new InvalidOperationException(
+                $"Refusing non-loopback bind '{host}'. Detailed Proxy Mode strictly restricts binding to 127.0.0.1 or localhost.");
+        }
+
+        int port = uri.Port > 0 ? uri.Port : 11435;
+        return ($"http://{host}:{port}", port);
+    }
+
     private async Task StopInternalAsync()
     {
         IsRunning = false;
-        if (_app is not null)
+
+        if (_acceptCts is not null)
+        {
+            _acceptCts.Cancel();
+        }
+
+        if (_listener is not null)
         {
             try
             {
-                await _app.StopAsync(CancellationToken.None);
-                await _app.DisposeAsync();
+                _listener.Stop();
+                _listener.Close();
             }
             catch
             {
             }
-            _app = null;
+            _listener = null;
         }
+
+        if (_acceptLoopTask is not null)
+        {
+            try
+            {
+                await _acceptLoopTask.WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+            }
+            _acceptLoopTask = null;
+        }
+
+        _acceptCts?.Dispose();
+        _acceptCts = null;
 
         _upstreamClient?.Dispose();
         _upstreamClient = null;
         _activeRequests.Clear();
     }
 
-    private async Task HandleProxyRequestAsync(HttpContext context)
+    private async Task AcceptLoopAsync(HttpListener listener, CancellationToken ct)
     {
-        if (_upstreamClient is null)
+        while (!ct.IsCancellationRequested && listener.IsListening)
         {
-            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            HttpListenerContext ctx;
+            try
+            {
+                ctx = await listener.GetContextAsync().WaitAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (HttpListenerException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+
+            _ = Task.Run(() => HandleContextSafelyAsync(ctx, ct), ct);
+        }
+    }
+
+    private async Task HandleContextSafelyAsync(HttpListenerContext ctx, CancellationToken serverCt)
+    {
+        if (!_concurrencyGate.Wait(0))
+        {
+            await WriteErrorResponseAsync(ctx.Response, 429, "Too Many Requests: proxy concurrency limit reached.");
             return;
         }
 
-        string path = context.Request.Path.Value ?? "/";
-        string query = context.Request.QueryString.Value ?? "";
+        try
+        {
+            await HandleProxyRequestAsync(ctx, serverCt);
+        }
+        catch
+        {
+            try
+            {
+                ctx.Response.Abort();
+            }
+            catch
+            {
+            }
+        }
+        finally
+        {
+            _concurrencyGate.Release();
+        }
+    }
+
+    private async Task HandleProxyRequestAsync(HttpListenerContext ctx, CancellationToken serverCt)
+    {
+        HttpListenerRequest req = ctx.Request;
+        HttpListenerResponse resp = ctx.Response;
+
+        if (_upstreamClient is null)
+        {
+            await WriteErrorResponseAsync(resp, 503, "Proxy upstream not initialized.");
+            return;
+        }
+
+        // Security 1: Validate Host header (DNS rebinding protection)
+        if (!IsAllowedHostHeader(req.Headers["Host"], _listenPort))
+        {
+            await WriteErrorResponseAsync(resp, 403, "Forbidden: invalid Host header.");
+            return;
+        }
+
+        // Security 2: Validate Origin header if present (CORS protection)
+        string? origin = req.Headers["Origin"];
+        if (!string.IsNullOrEmpty(origin) && !IsAllowedLoopbackOrigin(origin))
+        {
+            await WriteErrorResponseAsync(resp, 403, "Forbidden: cross-origin request rejected.");
+            return;
+        }
+
+        // Security 3: Enforce body size limit (DoS protection)
+        if (req.ContentLength64 > MaxRequestBodyBytes)
+        {
+            await WriteErrorResponseAsync(resp, 413, "Payload Too Large.");
+            return;
+        }
+
+        string path = req.Url?.AbsolutePath ?? "/";
+        string query = req.Url?.Query ?? "";
         string targetUri = $"{UpstreamUrl}{path}{query}";
 
         bool isInferenceEndpoint =
@@ -134,10 +273,22 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         byte[]? requestBytes = null;
         string modelName = "unknown";
 
-        if (context.Request.ContentLength is > 0 || HttpMethods.IsPost(context.Request.Method))
+        if (req.HasEntityBody)
         {
             using var ms = new MemoryStream();
-            await context.Request.Body.CopyToAsync(ms, context.RequestAborted);
+            byte[] buf = new byte[8192];
+            long totalRead = 0;
+            int read;
+            while ((read = await req.InputStream.ReadAsync(buf, serverCt)) > 0)
+            {
+                totalRead += read;
+                if (totalRead > MaxRequestBodyBytes)
+                {
+                    await WriteErrorResponseAsync(resp, 413, "Payload Too Large.");
+                    return;
+                }
+                ms.Write(buf, 0, read);
+            }
             requestBytes = ms.ToArray();
 
             if (isInferenceEndpoint && requestBytes.Length > 0)
@@ -146,115 +297,133 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
             }
         }
 
-        using var upstreamReq = new HttpRequestMessage(new HttpMethod(context.Request.Method), targetUri);
+        using var upstreamReq = new HttpRequestMessage(new HttpMethod(req.HttpMethod), targetUri);
         if (requestBytes is not null)
         {
             upstreamReq.Content = new ByteArrayContent(requestBytes);
-            if (!string.IsNullOrEmpty(context.Request.ContentType))
+            if (!string.IsNullOrEmpty(req.ContentType))
             {
-                upstreamReq.Content.Headers.TryAddWithoutValidation("Content-Type", context.Request.ContentType);
+                upstreamReq.Content.Headers.TryAddWithoutValidation("Content-Type", req.ContentType);
             }
         }
 
-        // Forward headers transparently without storing credentials or copying hop-by-hop headers
-        foreach (var header in context.Request.Headers)
+        // Forward non-hop-by-hop headers transparently without storing credentials
+        foreach (string? key in req.Headers.AllKeys)
         {
-            if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Keep-Alive", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(key) ||
+                key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("Keep-Alive", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
-            upstreamReq.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
+
+            string[]? values = req.Headers.GetValues(key);
+            if (values is not null)
+            {
+                upstreamReq.Headers.TryAddWithoutValidation(key, values);
+            }
         }
 
         if (!isInferenceEndpoint)
         {
-            await ForwardNonInferenceAsync(context, upstreamReq);
+            await ForwardNonInferenceAsync(resp, upstreamReq, serverCt);
             return;
         }
 
-        await ForwardAndMeasureInferenceAsync(context, upstreamReq, modelName, path);
+        await ForwardAndMeasureInferenceAsync(resp, upstreamReq, modelName, path, serverCt);
     }
 
-    private async Task ForwardNonInferenceAsync(HttpContext context, HttpRequestMessage upstreamReq)
+    private async Task ForwardNonInferenceAsync(HttpListenerResponse clientResp, HttpRequestMessage upstreamReq, CancellationToken ct)
     {
         try
         {
-            using HttpResponseMessage resp = await _upstreamClient!.SendAsync(
+            using HttpResponseMessage upstreamResp = await _upstreamClient!.SendAsync(
                 upstreamReq,
                 HttpCompletionOption.ResponseHeadersRead,
-                context.RequestAborted);
+                ct);
 
-            context.Response.StatusCode = (int)resp.StatusCode;
-            CopyResponseHeaders(resp, context.Response);
-            await resp.Content.CopyToAsync(context.Response.Body, context.RequestAborted);
+            clientResp.StatusCode = (int)upstreamResp.StatusCode;
+            CopyResponseHeaders(upstreamResp, clientResp);
+            clientResp.SendChunked = true;
+
+            await using Stream upstreamStream = await upstreamResp.Content.ReadAsStreamAsync(ct);
+            await upstreamStream.CopyToAsync(clientResp.OutputStream, ct);
+            clientResp.Close();
         }
-        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Client cancelled
-        }
-        catch (Exception ex)
-        {
-            if (!context.Response.HasStarted)
-            {
-                context.Response.StatusCode = StatusCodes.Status502BadGateway;
-                await context.Response.WriteAsync($"Upstream Ollama error: {ex.Message}");
-            }
+            await WriteErrorResponseAsync(clientResp, 502, $"Upstream Ollama error: {ex.Message}");
         }
     }
 
     private async Task ForwardAndMeasureInferenceAsync(
-        HttpContext context,
+        HttpListenerResponse clientResp,
         HttpRequestMessage upstreamReq,
         string modelName,
-        string endpointPath)
+        string endpointPath,
+        CancellationToken serverCt)
     {
         string requestId = Guid.NewGuid().ToString("N")[..8];
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+
+        ITokenEstimator estimator = await _tokenizerFactory.GetEstimatorAsync(UpstreamUrl, modelName, serverCt);
         var sw = Stopwatch.StartNew();
 
-        var tracker = new ActiveInferenceTracker(requestId, modelName, endpointPath, startedAt, _tokenEstimator);
+        var tracker = new ActiveInferenceTracker(requestId, modelName, endpointPath, startedAt, estimator);
         UpdateActive(tracker.ToSnapshot(InferenceExecutionState.ProcessingPrompt, sw.Elapsed.TotalMilliseconds));
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
 
         try
         {
-            using HttpResponseMessage resp = await _upstreamClient!.SendAsync(
+            using HttpResponseMessage upstreamResp = await _upstreamClient!.SendAsync(
                 upstreamReq,
                 HttpCompletionOption.ResponseHeadersRead,
-                context.RequestAborted);
+                linkedCts.Token);
 
-            context.Response.StatusCode = (int)resp.StatusCode;
-            CopyResponseHeaders(resp, context.Response);
+            clientResp.StatusCode = (int)upstreamResp.StatusCode;
+            CopyResponseHeaders(upstreamResp, clientResp);
+            clientResp.SendChunked = true;
 
-            if (!resp.IsSuccessStatusCode)
+            if (!upstreamResp.IsSuccessStatusCode)
             {
-                string errBody = await resp.Content.ReadAsStringAsync(context.RequestAborted);
-                await context.Response.WriteAsync(errBody, context.RequestAborted);
-                FinalizeTracker(tracker, InferenceExecutionState.Failed, sw.Elapsed.TotalMilliseconds, $"HTTP {(int)resp.StatusCode}");
+                byte[] errBytes = await upstreamResp.Content.ReadAsByteArrayAsync(linkedCts.Token);
+                await clientResp.OutputStream.WriteAsync(errBytes, linkedCts.Token);
+                clientResp.Close();
+                FinalizeTracker(tracker, InferenceExecutionState.Failed, sw.Elapsed.TotalMilliseconds, $"HTTP {(int)upstreamResp.StatusCode}");
                 return;
             }
 
-            await using Stream upstreamStream = await resp.Content.ReadAsStreamAsync(context.RequestAborted);
+            await using Stream upstreamStream = await upstreamResp.Content.ReadAsStreamAsync(linkedCts.Token);
             using var reader = new StreamReader(upstreamStream, Encoding.UTF8);
 
             DateTimeOffset lastEmit = DateTimeOffset.UtcNow;
 
-            while (!context.RequestAborted.IsCancellationRequested)
+            while (!linkedCts.IsCancellationRequested)
             {
-                string? line = await reader.ReadLineAsync(context.RequestAborted);
+                string? line = await reader.ReadLineAsync(linkedCts.Token);
                 if (line is null)
                 {
                     break;
                 }
 
-                // Forward immediately without buffering
                 byte[] lineBytes = Encoding.UTF8.GetBytes(line + "\n");
-                await context.Response.Body.WriteAsync(lineBytes, context.RequestAborted);
-                await context.Response.Body.FlushAsync(context.RequestAborted);
+                try
+                {
+                    await clientResp.OutputStream.WriteAsync(lineBytes, linkedCts.Token);
+                    await clientResp.OutputStream.FlushAsync(linkedCts.Token);
+                }
+                catch (Exception ex) when (ex is HttpListenerException or IOException or ObjectDisposedException)
+                {
+                    // Downstream client disconnected/cancelled
+                    linkedCts.Cancel();
+                    FinalizeTracker(tracker, InferenceExecutionState.Cancelled, sw.Elapsed.TotalMilliseconds, "Client disconnected");
+                    return;
+                }
 
                 if (string.IsNullOrWhiteSpace(line))
                 {
@@ -282,7 +451,9 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                 }
             }
 
-            InferenceExecutionState finalState = context.RequestAborted.IsCancellationRequested
+            clientResp.Close();
+
+            InferenceExecutionState finalState = linkedCts.IsCancellationRequested
                 ? InferenceExecutionState.Cancelled
                 : InferenceExecutionState.Completed;
 
@@ -290,15 +461,77 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         }
         catch (OperationCanceledException)
         {
-            FinalizeTracker(tracker, InferenceExecutionState.Cancelled, sw.Elapsed.TotalMilliseconds, "Cancelled by client");
+            FinalizeTracker(tracker, InferenceExecutionState.Cancelled, sw.Elapsed.TotalMilliseconds, "Cancelled");
+            try { clientResp.Abort(); } catch { }
         }
         catch (Exception ex)
         {
             FinalizeTracker(tracker, InferenceExecutionState.Failed, sw.Elapsed.TotalMilliseconds, ex.Message);
-            if (!context.Response.HasStarted)
+            await WriteErrorResponseAsync(clientResp, 502, $"Proxy error: {ex.Message}");
+        }
+    }
+
+    private static bool IsAllowedHostHeader(string? hostHeader, int expectedPort)
+    {
+        if (string.IsNullOrWhiteSpace(hostHeader))
+        {
+            return false;
+        }
+
+        string h = hostHeader.Trim();
+        return h.Equals($"127.0.0.1:{expectedPort}", StringComparison.OrdinalIgnoreCase)
+            || h.Equals($"localhost:{expectedPort}", StringComparison.OrdinalIgnoreCase)
+            || h.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || h.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsAllowedLoopbackOrigin(string origin)
+    {
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri))
+        {
+            return false;
+        }
+
+        return uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task WriteErrorResponseAsync(HttpListenerResponse resp, int statusCode, string message)
+    {
+        try
+        {
+            resp.StatusCode = statusCode;
+            resp.ContentType = "text/plain; charset=utf-8";
+            byte[] bytes = Encoding.UTF8.GetBytes(message);
+            await resp.OutputStream.WriteAsync(bytes);
+            resp.Close();
+        }
+        catch
+        {
+        }
+    }
+
+    private static void CopyResponseHeaders(HttpResponseMessage upstream, HttpListenerResponse target)
+    {
+        if (upstream.Content.Headers.ContentType is not null)
+        {
+            target.ContentType = upstream.Content.Headers.ContentType.ToString();
+        }
+
+        foreach (var h in upstream.Headers)
+        {
+            if (h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                h.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+                h.Key.Equals("Server", StringComparison.OrdinalIgnoreCase))
             {
-                context.Response.StatusCode = StatusCodes.Status502BadGateway;
-                await context.Response.WriteAsync($"Proxy error: {ex.Message}");
+                continue;
+            }
+            try
+            {
+                target.Headers[h.Key] = string.Join(", ", h.Value);
+            }
+            catch
+            {
             }
         }
     }
@@ -343,25 +576,6 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         }
     }
 
-    private static void CopyResponseHeaders(HttpResponseMessage upstream, HttpResponse target)
-    {
-        foreach (var h in upstream.Headers)
-        {
-            if (!h.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
-            {
-                target.Headers[h.Key] = h.Value.ToArray();
-            }
-        }
-
-        foreach (var h in upstream.Content.Headers)
-        {
-            if (!h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
-            {
-                target.Headers[h.Key] = h.Value.ToArray();
-            }
-        }
-    }
-
     private static string? TryExtractModelName(byte[] jsonBytes)
     {
         try
@@ -386,14 +600,18 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         }
         _disposed = true;
         await StopAsync();
+        if (_tokenizerFactory is IDisposable d)
+        {
+            d.Dispose();
+        }
         _lifecycleLock.Dispose();
+        _concurrencyGate.Dispose();
     }
 
     private sealed class ActiveInferenceTracker
     {
         private readonly ITokenEstimator _estimator;
         private readonly StringBuilder _accumulatedText = new();
-        private readonly StringBuilder _accumulatedVisibleText = new();
         private readonly Queue<(double ElapsedMs, int TotalEstimatedTokens)> _window = new();
 
         private double? _ttftMs;
@@ -402,7 +620,6 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         private double _currentTokPerSec;
         private double _maxTokPerSec;
 
-        // Official Ollama completion metrics
         private int? _officialPromptTokens;
         private double? _officialPromptEvalMs;
         private int? _officialOutputTokens;
@@ -440,13 +657,11 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                 string? visiblePiece = null;
                 string? thinkingPiece = null;
 
-                // /api/generate
                 if (root.TryGetProperty("response", out JsonElement respEl) && respEl.ValueKind == JsonValueKind.String)
                 {
                     visiblePiece = respEl.GetString();
                 }
 
-                // /api/chat
                 if (root.TryGetProperty("message", out JsonElement msgEl) && msgEl.ValueKind == JsonValueKind.Object)
                 {
                     if (msgEl.TryGetProperty("content", out JsonElement contentEl) && contentEl.ValueKind == JsonValueKind.String)
@@ -459,13 +674,11 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                     }
                 }
 
-                // /api/generate thinking
                 if (root.TryGetProperty("thinking", out JsonElement genThinkEl) && genThinkEl.ValueKind == JsonValueKind.String)
                 {
                     thinkingPiece ??= genThinkEl.GetString();
                 }
 
-                // OpenAI /v1/chat/completions
                 if (root.TryGetProperty("choices", out JsonElement choicesEl) && choicesEl.ValueKind == JsonValueKind.Array && choicesEl.GetArrayLength() > 0)
                 {
                     JsonElement first = choicesEl[0];
@@ -487,12 +700,13 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                     }
                     if (!string.IsNullOrEmpty(visiblePiece))
                     {
-                        _firstVisibleMs ??= elapsedMs;
+                        if (_firstVisibleMs is null && !string.IsNullOrWhiteSpace(visiblePiece))
+                        {
+                            _firstVisibleMs = elapsedMs;
+                        }
                         _accumulatedText.Append(visiblePiece);
-                        _accumulatedVisibleText.Append(visiblePiece);
                     }
 
-                    // BPE estimate on accumulated generated text (never chunk count)
                     _estimatedOutputTokens = _estimator.EstimateTokenCount(_accumulatedText.ToString());
                     UpdateWindowSpeed(elapsedMs, _estimatedOutputTokens);
                 }
@@ -528,7 +742,6 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
             }
             catch
             {
-                // Ignore malformed JSON lines
             }
         }
 
@@ -611,7 +824,7 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                 : MetricValue<double>.Unavailable("Detailed Proxy", "ms", target, "Awaiting first token", now);
 
             MetricValue<double> firstVisible = _firstVisibleMs.HasValue
-                ? MetricValue<double>.Measured(_firstVisibleMs.Value, "Detailed Proxy (first non-thinking content)", "ms", target, now)
+                ? MetricValue<double>.Measured(_firstVisibleMs.Value, "Detailed Proxy (first visible non-thinking text)", "ms", target, now)
                 : MetricValue<double>.Unavailable("Detailed Proxy", "ms", target, "Awaiting visible answer content", now);
 
             MetricValue<double> loadDur = _officialLoadMs.HasValue

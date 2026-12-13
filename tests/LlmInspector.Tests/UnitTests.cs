@@ -1,15 +1,11 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
-using System.Text.Json;
 using LlmInspector.Core.Collections;
 using LlmInspector.Core.Metrics;
 using LlmInspector.Core.Models;
 using LlmInspector.Core.Services;
 using LlmInspector.Ollama;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http;
 using Xunit;
 
 namespace LlmInspector.Tests;
@@ -68,26 +64,26 @@ public sealed class CoreAndOllamaUnitTests
     {
         var entry = new InferenceHistoryEntry(
             "req1",
-            "qwen2.5-coder:3b",
+            "qwen3:0.6b",
             "/api/generate",
             InferenceExecutionState.Completed,
             DateTimeOffset.UtcNow.AddSeconds(-2),
             DateTimeOffset.UtcNow,
-            MetricValue<int>.Measured(10, "Ollama", "tokens", "qwen2.5-coder:3b"),
-            MetricValue<int>.Measured(20, "Ollama", "tokens", "qwen2.5-coder:3b"),
-            MetricValue<double>.Derived(100.0, "Ollama", "tok/s", "qwen2.5-coder:3b"),
-            MetricValue<double>.Estimated(110.0, "Proxy", "tok/s", "qwen2.5-coder:3b", "window"),
-            MetricValue<double>.Derived(500.0, "Ollama", "tok/s", "qwen2.5-coder:3b"),
-            MetricValue<double>.Measured(45.0, "Proxy", "ms", "qwen2.5-coder:3b"),
-            MetricValue<double>.Measured(45.0, "Proxy", "ms", "qwen2.5-coder:3b"),
-            MetricValue<double>.Measured(10.0, "Ollama", "ms", "qwen2.5-coder:3b"),
-            MetricValue<double>.Measured(250.0, "Ollama", "ms", "qwen2.5-coder:3b"),
+            MetricValue<int>.Measured(10, "Ollama", "tokens", "qwen3:0.6b"),
+            MetricValue<int>.Measured(20, "Ollama", "tokens", "qwen3:0.6b"),
+            MetricValue<double>.Derived(100.0, "Ollama", "tok/s", "qwen3:0.6b"),
+            MetricValue<double>.Estimated(110.0, "Proxy", "tok/s", "qwen3:0.6b", "window"),
+            MetricValue<double>.Derived(500.0, "Ollama", "tok/s", "qwen3:0.6b"),
+            MetricValue<double>.Measured(45.0, "Proxy", "ms", "qwen3:0.6b"),
+            MetricValue<double>.Measured(45.0, "Proxy", "ms", "qwen3:0.6b"),
+            MetricValue<double>.Measured(10.0, "Ollama", "ms", "qwen3:0.6b"),
+            MetricValue<double>.Measured(250.0, "Ollama", "ms", "qwen3:0.6b"),
             null);
 
         string csv = ExportService.ExportHistoryToCsv([entry]);
         string json = ExportService.ExportHistoryToJson([entry]);
 
-        Assert.Contains("qwen2.5-coder:3b", csv);
+        Assert.Contains("qwen3:0.6b", csv);
         Assert.Contains("100.00", csv);
         Assert.Contains("\"RequestId\": \"req1\"", json);
     }
@@ -127,7 +123,6 @@ public sealed class CoreAndOllamaUnitTests
             Assert.Equal(64L * 1024 * 1024, parsed.KvCacheBytes);
             Assert.Equal(4096, parsed.ContextSlotSize);
 
-            // Simulate rotation (smaller file with new offload)
             File.WriteAllText(logPath, $"""
                 time={nowIso} level=INFO source=server.go:100 msg="loading model tensors"
                 load_tensors: offloaded 12/40 layers to GPU
@@ -155,48 +150,99 @@ public sealed class CoreAndOllamaUnitTests
     }
 
     [Fact]
-    public async Task OllamaInferenceProxy_StreamsTracksAndFinalizesWithOfficialMetrics()
+    public void ModelSpecificBpeTokenizer_AppliesMergesAndSpecialTokens()
     {
-        // Start a mock Ollama upstream server
+        var tokens = new[] { "h", "e", "l", "o", "he", "ll", "llo", "hello", "<|im_end|>" };
+        var merges = new[] { "h e", "l l", "he llo", "l o" };
+        var tok = new ModelSpecificBpeTokenizer("test-bpe", tokens, merges);
+
+        Assert.True(tok.IsModelSpecific);
+        int c1 = tok.EstimateTokenCount("hello<|im_end|>");
+        Assert.True(c1 >= 2);
+    }
+
+    [Theory]
+    [InlineData("http://0.0.0.0:11435")]
+    [InlineData("http://192.168.1.50:11435")]
+    [InlineData("https://127.0.0.1:11435")]
+    public async Task OllamaInferenceProxy_RefusesNonLoopbackOrHttpsListenUrl(string badUrl)
+    {
+        await using var proxy = new OllamaInferenceProxy();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            proxy.StartAsync(badUrl, "http://127.0.0.1:11434"));
+    }
+
+    [Fact]
+    public async Task OllamaInferenceProxy_StreamsTracksAndEnforcesSecurityControls()
+    {
         int upstreamPort = GetFreePort();
         int proxyPort = GetFreePort();
 
-        WebApplicationBuilder builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseUrls($"http://127.0.0.1:{upstreamPort}");
-        await using WebApplication upstream = builder.Build();
+        using var upstreamListener = new HttpListener();
+        upstreamListener.Prefixes.Add($"http://127.0.0.1:{upstreamPort}/");
+        upstreamListener.Start();
 
-        upstream.MapPost("/api/generate", async (HttpContext ctx) =>
+        var upstreamCts = new CancellationTokenSource();
+        Task upstreamLoop = Task.Run(async () =>
         {
-            using var reader = new StreamReader(ctx.Request.Body);
-            string reqBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (reqBody.Contains("mock-slow"))
+            while (!upstreamCts.IsCancellationRequested)
             {
-                await Task.Delay(5000, ctx.RequestAborted);
-                return;
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await upstreamListener.GetContextAsync().WaitAsync(upstreamCts.Token);
+                }
+                catch
+                {
+                    break;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    using var sr = new StreamReader(ctx.Request.InputStream);
+                    string reqBody = await sr.ReadToEndAsync();
+                    if (reqBody.Contains("mock-slow"))
+                    {
+                        ctx.Response.ContentType = "application/x-ndjson";
+                        byte[] first = Encoding.UTF8.GetBytes("{\"model\":\"mock-slow\",\"response\":\"start \",\"done\":false}\n");
+                        await ctx.Response.OutputStream.WriteAsync(first);
+                        await ctx.Response.OutputStream.FlushAsync();
+                        for (int k = 0; k < 20; k++)
+                        {
+                            await Task.Delay(50);
+                            byte[] chunk = Encoding.UTF8.GetBytes("{\"model\":\"mock-slow\",\"response\":\"tick \",\"done\":false}\n");
+                            try
+                            {
+                                await ctx.Response.OutputStream.WriteAsync(chunk);
+                                await ctx.Response.OutputStream.FlushAsync();
+                            }
+                            catch
+                            {
+                                break;
+                            }
+                        }
+                        try { ctx.Response.Abort(); } catch { }
+                        return;
+                    }
+
+                    ctx.Response.ContentType = "application/x-ndjson";
+                    byte[] c1 = Encoding.UTF8.GetBytes("{\"model\":\"mock-model\",\"thinking\":\"Let me think...\",\"done\":false}\n");
+                    await ctx.Response.OutputStream.WriteAsync(c1);
+                    await ctx.Response.OutputStream.FlushAsync();
+                    await Task.Delay(40);
+
+                    byte[] c2 = Encoding.UTF8.GetBytes("{\"model\":\"mock-model\",\"response\":\"Hello world! \",\"done\":false}\n");
+                    await ctx.Response.OutputStream.WriteAsync(c2);
+                    await ctx.Response.OutputStream.FlushAsync();
+                    await Task.Delay(40);
+
+                    byte[] c3 = Encoding.UTF8.GetBytes("{\"model\":\"mock-model\",\"response\":\"Done.\",\"done\":true,\"prompt_eval_count\":15,\"prompt_eval_duration\":15000000,\"eval_count\":20,\"eval_duration\":200000000,\"load_duration\":5000000,\"total_duration\":250000000}\n");
+                    await ctx.Response.OutputStream.WriteAsync(c3);
+                    await ctx.Response.OutputStream.FlushAsync();
+                    ctx.Response.Close();
+                });
             }
-
-            ctx.Response.ContentType = "application/x-ndjson";
-            // Chunk 1: thinking only
-            await ctx.Response.WriteAsync("{\"model\":\"mock-model\",\"thinking\":\"Let me think...\",\"done\":false}\n", ctx.RequestAborted);
-            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
-            await Task.Delay(40, ctx.RequestAborted);
-
-            // Chunk 2: visible answer
-            await ctx.Response.WriteAsync("{\"model\":\"mock-model\",\"response\":\"Hello world! \",\"done\":false}\n", ctx.RequestAborted);
-            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
-            await Task.Delay(40, ctx.RequestAborted);
-
-            // Chunk 3: done with official counts
-            await ctx.Response.WriteAsync("{\"model\":\"mock-model\",\"response\":\"Done.\",\"done\":true,\"prompt_eval_count\":15,\"prompt_eval_duration\":15000000,\"eval_count\":20,\"eval_duration\":200000000,\"load_duration\":5000000,\"total_duration\":250000000}\n", ctx.RequestAborted);
-            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
         });
-
-        upstream.MapPost("/api/slow", async (HttpContext ctx) =>
-        {
-            await Task.Delay(5000, ctx.RequestAborted);
-        });
-
-        await upstream.StartAsync();
 
         await using var proxy = new OllamaInferenceProxy();
         var completedTcs = new TaskCompletionSource<InferenceHistoryEntry>();
@@ -205,10 +251,15 @@ public sealed class CoreAndOllamaUnitTests
         await proxy.StartAsync($"http://127.0.0.1:{proxyPort}", $"http://127.0.0.1:{upstreamPort}");
 
         using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false });
-        using HttpResponseMessage resp = await client.PostAsJsonAsync(
-            $"http://127.0.0.1:{proxyPort}/api/generate",
-            new { model = "mock-model", prompt = "SECRET_PROMPT_DO_NOT_STORE", stream = true });
 
+        // 1. Streaming + thinking/visible separation + official metrics
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{proxyPort}/api/generate")
+        {
+            Content = JsonContent.Create(new { model = "mock-model", prompt = "SECRET_PROMPT_DO_NOT_STORE", stream = true })
+        };
+        req.Headers.TryAddWithoutValidation("Authorization", "Bearer SECRET_API_KEY_123");
+
+        using HttpResponseMessage resp = await client.SendAsync(req);
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
         string body = await resp.Content.ReadAsStringAsync();
         Assert.Contains("Hello world!", body);
@@ -220,28 +271,55 @@ public sealed class CoreAndOllamaUnitTests
         Assert.Equal(MetricReliability.Measured, historyEntry.InputTokens.Reliability);
         Assert.Equal(20, historyEntry.OutputTokens.Value);
         Assert.Equal(MetricReliability.Measured, historyEntry.OutputTokens.Reliability);
-        Assert.InRange(historyEntry.AverageTokensPerSec.Value, 99.0, 101.0); // 20 / 0.2s = 100 tok/s
-        Assert.True(historyEntry.TimeToFirstVisibleAnswerMs.Value >= historyEntry.TtftMs.Value);
+        Assert.InRange(historyEntry.AverageTokensPerSec.Value, 99.0, 101.0);
+        Assert.True(historyEntry.TimeToFirstVisibleAnswerMs.Value > historyEntry.TtftMs.Value);
 
-        // Verify prompt text is NOT stored in exported JSON
         string exported = ExportService.ExportHistoryToJson(proxy.History);
         Assert.DoesNotContain("SECRET_PROMPT_DO_NOT_STORE", exported);
+        Assert.DoesNotContain("SECRET_API_KEY_123", exported);
 
-        // Verify cancellation pass-through
+        // 2. Security: reject cross-origin CORS request
+        using var corsReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{proxyPort}/api/version");
+        corsReq.Headers.TryAddWithoutValidation("Origin", "https://evil.example.com");
+        using HttpResponseMessage corsResp = await client.SendAsync(corsReq);
+        Assert.Equal(HttpStatusCode.Forbidden, corsResp.StatusCode);
+
+        // 3. Security: reject invalid Host header (DNS rebinding)
+        using var hostReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{proxyPort}/api/version");
+        hostReq.Headers.Host = "evil.example.com:11435";
+        using HttpResponseMessage hostResp = await client.SendAsync(hostReq);
+        Assert.Equal(HttpStatusCode.Forbidden, hostResp.StatusCode);
+
+        // 4. Cancellation pass-through
         using var cancelCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(120));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
         {
-            await client.PostAsJsonAsync(
-                $"http://127.0.0.1:{proxyPort}/api/generate",
-                new { model = "mock-slow", prompt = "slow", stream = true },
-                cancelCts.Token);
+            using var slowReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{proxyPort}/api/generate")
+            {
+                Content = JsonContent.Create(new { model = "mock-slow", prompt = "slow", stream = true })
+            };
+            using HttpResponseMessage slowResp = await client.SendAsync(slowReq, HttpCompletionOption.ResponseHeadersRead, cancelCts.Token);
+            using Stream s = await slowResp.Content.ReadAsStreamAsync(cancelCts.Token);
+            byte[] buf = new byte[1024];
+            while (await s.ReadAsync(buf, cancelCts.Token) > 0) { }
         });
 
-        await Task.Delay(150);
-        Assert.Contains(proxy.History, h => h.FinalState == InferenceExecutionState.Cancelled || h.FinalState == InferenceExecutionState.Failed);
+        bool recorded = false;
+        for (int i = 0; i < 30; i++)
+        {
+            if (proxy.History.Any(h => h.FinalState is InferenceExecutionState.Cancelled or InferenceExecutionState.Failed))
+            {
+                recorded = true;
+                break;
+            }
+            await Task.Delay(100);
+        }
+        Assert.True(recorded, $"Expected Cancelled/Failed in history. Count={proxy.History.Count}, Active={proxy.ActiveRequests.Count}");
 
         await proxy.StopAsync();
-        await upstream.StopAsync();
+        upstreamCts.Cancel();
+        upstreamListener.Stop();
+        await upstreamLoop;
     }
 
     private static int GetFreePort()

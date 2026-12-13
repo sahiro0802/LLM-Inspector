@@ -47,24 +47,24 @@ public sealed class WindowsMemoryMonitor : IMemoryMonitor
         long ollamaPrivate = 0;
         int ollamaProcCount = 0;
 
-        foreach (Process proc in Process.GetProcesses())
+        string[] ollamaProcNames = ["ollama", "ollama app", "ollama_llama_server"];
+        foreach (string procName in ollamaProcNames)
         {
-            try
+            foreach (Process proc in Process.GetProcessesByName(procName))
             {
-                if (WindowsCpuMonitor.IsOllamaProcess(proc.ProcessName))
+                try
                 {
                     ollamaWorkingSet += proc.WorkingSet64;
                     ollamaPrivate += proc.PrivateMemorySize64;
                     ollamaProcCount++;
                 }
-            }
-            catch
-            {
-                // Ignore exited/inaccessible process
-            }
-            finally
-            {
-                proc.Dispose();
+                catch
+                {
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
             }
         }
 

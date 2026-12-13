@@ -27,8 +27,8 @@
         </StackPanel>
 
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-          <Button Content="Start / Pause" Command="{Binding ToggleMonitoringCommand}" Padding="10,4"/>
-          <Button Content="Refresh" Command="{Binding RefreshNowCommand}" Padding="10,4"/>
+          <Button Content="{Binding BtnStartPauseLabel}" Command="{Binding ToggleMonitoringCommand}" Padding="10,4"/>
+          <Button Content="{Binding BtnRefreshLabel}" Command="{Binding RefreshNowCommand}" Padding="10,4"/>
         </StackPanel>
       </Grid>
     </Border>
@@ -62,7 +62,7 @@
 
           <!-- 1. OVERVIEW -->
           <StackPanel IsVisible="{Binding IsOverviewVisible}" Spacing="12">
-            <TextBlock Text="Overview" FontSize="18" FontWeight="Bold"/>
+            <TextBlock Text="{Binding OverviewTitleLabel}" FontSize="18" FontWeight="Bold"/>
 
             <Grid ColumnDefinitions="*,*,*,*,*">
               <Border Grid.Column="0" Classes="panel" Margin="0,0,8,0">
@@ -93,7 +93,7 @@
                     <TextBlock Text="VRAM" Classes="muted"/>
                     <TextBlock Grid.Column="1" Text="{Binding VramTag}" Classes="tag"/>
                   </Grid>
-                  <TextBlock Text="{Binding VramHeadline}" FontSize="18" FontWeight="SemiBold"/>
+                  <TextBlock Text="{Binding VramHeadline}" FontSize="16" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                   <TextBlock Text="{Binding VramSubtext}" Classes="muted" TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
               </Border>
@@ -104,7 +104,7 @@
                     <TextBlock Text="RAM" Classes="muted"/>
                     <TextBlock Grid.Column="1" Text="{Binding RamTag}" Classes="tag"/>
                   </Grid>
-                  <TextBlock Text="{Binding RamHeadline}" FontSize="18" FontWeight="SemiBold"/>
+                  <TextBlock Text="{Binding RamHeadline}" FontSize="16" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                   <TextBlock Text="{Binding RamSubtext}" Classes="muted" TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
               </Border>
@@ -125,7 +125,7 @@
             <Border Classes="panel">
               <StackPanel Spacing="6">
                 <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Text="CPU % (Blue) / GPU % (Green) / Generation tok/s (Amber)" Classes="section-title"/>
+                  <TextBlock Text="{Binding OverviewChartTitleLabel}" Classes="section-title"/>
                   <TextBlock Grid.Column="1" Text="{Binding SelectedIntervalMs, StringFormat='Interval: {0} ms'}" Classes="muted"/>
                 </Grid>
                 <ctrl:TimeSeriesChartControl Height="170" MaxPoints="120" Series="{Binding OverviewComparisonSeries}"/>
@@ -136,10 +136,11 @@
             <Border Classes="panel">
               <StackPanel Spacing="8">
                 <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Text="Ollama Runtime &amp; Loaded Models" Classes="section-title"/>
+                  <TextBlock Text="{Binding OverviewOllamaSectionLabel}" Classes="section-title"/>
                   <TextBlock Grid.Column="1" Text="{Binding OllamaEndpointText}" Classes="muted"/>
                 </Grid>
                 <TextBlock Text="{Binding OllamaDiscoverySource, StringFormat='Discovery: {0}'}" Classes="muted"/>
+                <TextBlock Text="{Binding OverviewNoModelsLabel}" Classes="muted" IsVisible="{Binding HasNoLoadedModels}"/>
                 <ItemsControl ItemsSource="{Binding LoadedModels}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="vm:ModelPlacementRowDisplay">
@@ -161,13 +162,13 @@
 
           <!-- 2. INFERENCE -->
           <StackPanel IsVisible="{Binding IsInferenceVisible}" Spacing="12">
-            <TextBlock Text="Inference Performance" FontSize="18" FontWeight="Bold"/>
+            <TextBlock Text="{Binding InferenceTitleLabel}" FontSize="18" FontWeight="Bold"/>
 
             <Border Classes="panel">
               <StackPanel Spacing="8">
                 <TextBlock Text="{Binding InferenceNoticeText}" TextWrapping="Wrap"/>
                 <StackPanel Orientation="Horizontal" Spacing="16" VerticalAlignment="Center">
-                  <CheckBox Content="Enable Detailed Proxy Mode (localhost)" IsChecked="{Binding DetailedProxyEnabled}"/>
+                  <CheckBox Content="{Binding InferenceEnableProxyLabel}" IsChecked="{Binding DetailedProxyEnabled}"/>
                   <TextBlock Text="{Binding ProxyStatusMessage}" Classes="muted" VerticalAlignment="Center"/>
                 </StackPanel>
               </StackPanel>
@@ -175,7 +176,7 @@
 
             <Border Classes="panel">
               <StackPanel Spacing="6">
-                <TextBlock Text="Real-time Generation Speed (tok/s)" Classes="section-title"/>
+                <TextBlock Text="{Binding InferenceChartTitleLabel}" Classes="section-title"/>
                 <ctrl:TimeSeriesChartControl Height="150" MaxPoints="120" Series="{Binding InferenceChartSeries}"/>
               </StackPanel>
             </Border>
@@ -183,7 +184,8 @@
             <!-- Active Requests -->
             <Border Classes="panel">
               <StackPanel Spacing="6">
-                <TextBlock Text="Active Inference Requests" Classes="section-title"/>
+                <TextBlock Text="{Binding InferenceActiveTitleLabel}" Classes="section-title"/>
+                <TextBlock Text="{Binding InferenceNoActiveLabel}" Classes="muted" IsVisible="{Binding HasNoActiveRequests}"/>
                 <ItemsControl ItemsSource="{Binding ActiveRequests}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="vm:ActiveRequestRowDisplay">
@@ -207,12 +209,12 @@
             <!-- Built-in Benchmark / Test Client -->
             <Border Classes="panel">
               <StackPanel Spacing="8">
-                <TextBlock Text="Internal Test Client (Uses Proxy when enabled)" Classes="section-title"/>
-                <Grid ColumnDefinitions="240,*,Auto,Auto">
+                <TextBlock Text="{Binding InferenceTestClientLabel}" Classes="section-title"/>
+                <Grid ColumnDefinitions="200,*,Auto,Auto">
                   <ComboBox Grid.Column="0" ItemsSource="{Binding InstalledModelNames}" SelectedItem="{Binding SelectedBenchmarkModel}" HorizontalAlignment="Stretch" Margin="0,0,8,0"/>
                   <TextBox Grid.Column="1" Text="{Binding BenchmarkPrompt}" Margin="0,0,8,0"/>
-                  <Button Grid.Column="2" Content="Run Test" Command="{Binding RunBenchmarkCommand}" IsEnabled="{Binding !IsBenchmarkRunning}" Margin="0,0,8,0"/>
-                  <Button Grid.Column="3" Content="Cancel" Command="{Binding CancelBenchmarkCommand}" IsEnabled="{Binding IsBenchmarkRunning}"/>
+                  <Button Grid.Column="2" Content="{Binding BtnRunTestLabel}" Command="{Binding RunBenchmarkCommand}" IsEnabled="{Binding !IsBenchmarkRunning}" Margin="0,0,8,0"/>
+                  <Button Grid.Column="3" Content="{Binding BtnCancelLabel}" Command="{Binding CancelBenchmarkCommand}" IsEnabled="{Binding IsBenchmarkRunning}"/>
                 </Grid>
                 <TextBlock Text="{Binding BenchmarkResultText}" FontFamily="Consolas" FontSize="12"/>
               </StackPanel>
@@ -221,9 +223,12 @@
 
           <!-- 3. MODEL PLACEMENT -->
           <StackPanel IsVisible="{Binding IsModelPlacementVisible}" Spacing="12">
-            <TextBlock Text="Model Placement &amp; Offload" FontSize="18" FontWeight="Bold"/>
+            <TextBlock Text="{Binding PlacementTitleLabel}" FontSize="18" FontWeight="Bold"/>
             <Border Classes="panel">
               <TextBlock Text="{Binding PlacementNoteText}" TextWrapping="Wrap"/>
+            </Border>
+            <Border Classes="panel" IsVisible="{Binding HasNoLoadedModels}">
+              <TextBlock Text="{Binding PlacementEmptyLabel}" Classes="muted"/>
             </Border>
 
             <ItemsControl ItemsSource="{Binding LoadedModels}">
@@ -256,7 +261,7 @@
 
           <!-- 4. HARDWARE -->
           <StackPanel IsVisible="{Binding IsHardwareVisible}" Spacing="12">
-            <TextBlock Text="Hardware Monitor" FontSize="18" FontWeight="Bold"/>
+            <TextBlock Text="{Binding HardwareTitleLabel}" FontSize="18" FontWeight="Bold"/>
 
             <!-- CPU Section -->
             <Border Classes="panel">
@@ -318,7 +323,7 @@
             <Grid ColumnDefinitions="*,*">
               <Border Grid.Column="0" Classes="panel" Margin="0,0,8,0">
                 <StackPanel Spacing="4">
-                  <TextBlock Text="Memory (RAM)" Classes="section-title"/>
+                  <TextBlock Text="{Binding HardwareRamSectionLabel}" Classes="section-title"/>
                   <TextBlock Text="{Binding RamTotalText, StringFormat='Total: {0}'}"/>
                   <TextBlock Text="{Binding RamUsedText, StringFormat='Used: {0}'}"/>
                   <TextBlock Text="{Binding RamAvailableText, StringFormat='Available: {0}'}"/>
@@ -326,9 +331,9 @@
                 </StackPanel>
               </Border>
 
-              <Border Grid.Column="1" Classes="panel" Margin="0,0,8,0">
+              <Border Grid.Column="1" Classes="panel">
                 <StackPanel Spacing="4">
-                  <TextBlock Text="Top CPU / Ollama Processes" Classes="section-title"/>
+                  <TextBlock Text="{Binding HardwareProcessesSectionLabel}" Classes="section-title"/>
                   <ItemsControl ItemsSource="{Binding CpuProcesses}">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate x:DataType="vm:ProcessRowDisplay">
@@ -349,15 +354,17 @@
           <!-- 5. HISTORY -->
           <StackPanel IsVisible="{Binding IsHistoryVisible}" Spacing="12">
             <Grid ColumnDefinitions="*,Auto,Auto,Auto">
-              <TextBlock Text="Inference History" FontSize="18" FontWeight="Bold"/>
-              <Button Grid.Column="1" Content="Export CSV" Command="{Binding ExportHistoryCsvCommand}" Margin="0,0,8,0"/>
-              <Button Grid.Column="2" Content="Export JSON" Command="{Binding ExportHistoryJsonCommand}" Margin="0,0,8,0"/>
-              <Button Grid.Column="3" Content="Clear" Command="{Binding ClearHistoryCommand}"/>
+              <TextBlock Text="{Binding HistoryTitleLabel}" FontSize="18" FontWeight="Bold"/>
+              <Button Grid.Column="1" Content="{Binding BtnExportCsvLabel}" Command="{Binding ExportHistoryCsvCommand}" Margin="0,0,8,0"/>
+              <Button Grid.Column="2" Content="{Binding BtnExportJsonLabel}" Command="{Binding ExportHistoryJsonCommand}" Margin="0,0,8,0"/>
+              <Button Grid.Column="3" Content="{Binding BtnClearLabel}" Command="{Binding ClearHistoryCommand}"/>
             </Grid>
             <TextBlock Text="{Binding ExportStatusText}" Classes="muted"/>
 
             <Border Classes="panel">
-              <ItemsControl ItemsSource="{Binding HistoryRows}">
+              <StackPanel Spacing="4">
+                <TextBlock Text="{Binding HistoryEmptyLabel}" Classes="muted" IsVisible="{Binding HasNoHistory}"/>
+                <ItemsControl ItemsSource="{Binding HistoryRows}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:HistoryRowDisplay">
                     <Border Padding="6" Margin="0,2" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource SystemControlForegroundBaseLowBrush}">
@@ -378,36 +385,37 @@
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
+              </StackPanel>
             </Border>
           </StackPanel>
 
           <!-- 6. SETTINGS -->
           <StackPanel IsVisible="{Binding IsSettingsVisible}" Spacing="12">
-            <TextBlock Text="Settings" FontSize="18" FontWeight="Bold"/>
+            <TextBlock Text="{Binding SettingsTitleLabel}" FontSize="18" FontWeight="Bold"/>
             <Border Classes="panel">
               <StackPanel Spacing="12" MaxWidth="620" HorizontalAlignment="Left">
                 <StackPanel Spacing="4">
-                  <TextBlock Text="Sampling Interval (ms)" FontWeight="SemiBold"/>
+                  <TextBlock Text="{Binding SettingsIntervalLabel}" FontWeight="SemiBold"/>
                   <ComboBox ItemsSource="{Binding AllowedIntervals}" SelectedItem="{Binding SelectedIntervalMs}" Width="180"/>
                 </StackPanel>
 
                 <StackPanel Orientation="Horizontal" Spacing="20">
-                  <CheckBox Content="Dark Mode" IsChecked="{Binding IsDarkTheme}"/>
-                  <CheckBox Content="Japanese UI (日本語)" IsChecked="{Binding IsJapanese}"/>
+                  <CheckBox Content="{Binding SettingsDarkModeLabel}" IsChecked="{Binding IsDarkTheme}"/>
+                  <CheckBox Content="{Binding SettingsJapaneseUiLabel}" IsChecked="{Binding IsJapanese}"/>
                 </StackPanel>
 
                 <StackPanel Spacing="4">
-                  <TextBlock Text="Custom Ollama Endpoint (blank = auto-discover)" FontWeight="SemiBold"/>
+                  <TextBlock Text="{Binding SettingsOllamaEndpointLabel}" FontWeight="SemiBold"/>
                   <TextBox Text="{Binding CustomOllamaEndpoint}" Watermark="e.g. http://127.0.0.1:11434"/>
                 </StackPanel>
 
                 <StackPanel Spacing="4">
-                  <CheckBox Content="Enable Detailed Inference Proxy (opt-in localhost)" IsChecked="{Binding DetailedProxyEnabled}"/>
+                  <CheckBox Content="{Binding SettingsProxyEnableLabel}" IsChecked="{Binding DetailedProxyEnabled}"/>
                   <TextBox Text="{Binding ProxyListenUrl}"/>
                   <TextBlock Text="{Binding ProxyStatusMessage}" Classes="muted"/>
                 </StackPanel>
 
-                <CheckBox Content="Sanitize usernames, local paths, and private IPs on export" IsChecked="{Binding SanitizeExports}"/>
+                <CheckBox Content="{Binding SettingsSanitizeExportLabel}" IsChecked="{Binding SanitizeExports}"/>
               </StackPanel>
             </Border>
           </StackPanel>

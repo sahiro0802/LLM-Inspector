@@ -16,6 +16,9 @@ public sealed partial class WindowsWddmGpuProcessProvider : IGpuProcessSupplemen
     private readonly Dictionary<string, PerformanceCounter> _sharedCounters = new();
     private readonly Dictionary<string, PerformanceCounter> _engineCounters = new();
     private DateTimeOffset _lastRefresh = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastSample = DateTimeOffset.MinValue;
+    private IReadOnlyDictionary<int, (long DedicatedBytes, long SharedBytes, double EngineUtilPercent)> _cachedMap =
+        new Dictionary<int, (long, long, double)>();
     private bool _disposed;
 
     public Task<IReadOnlyDictionary<int, (long DedicatedBytes, long SharedBytes, double EngineUtilPercent)>> SampleProcessGpuUsageAsync(
@@ -24,7 +27,13 @@ public sealed partial class WindowsWddmGpuProcessProvider : IGpuProcessSupplemen
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        if ((now - _lastRefresh).TotalSeconds >= 3)
+        if ((now - _lastSample).TotalSeconds < 3.0 && _cachedMap.Count > 0)
+        {
+            return Task.FromResult(_cachedMap);
+        }
+
+        _lastSample = now;
+        if ((now - _lastRefresh).TotalSeconds >= 6.0)
         {
             RefreshInstances();
             _lastRefresh = now;
@@ -89,7 +98,8 @@ public sealed partial class WindowsWddmGpuProcessProvider : IGpuProcessSupplemen
             }
         }
 
-        IReadOnlyDictionary<int, (long, long, double)> result = map;
+        IReadOnlyDictionary<int, (long DedicatedBytes, long SharedBytes, double EngineUtilPercent)> result = map;
+        _cachedMap = result;
         return Task.FromResult(result);
     }
 

@@ -1,9 +1,9 @@
 # LLM Inspector
 
-[![Build and Unit Tests](https://github.com/your-org/LLM-Inspector/actions/workflows/ci.yml/badge.svg)](https://github.com/your-org/LLM-Inspector/actions/workflows/ci.yml)
+[![Build and Unit Tests](https://img.shields.io/badge/CI-GitHub%20Actions-blue.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **v0.1.0-alpha.1** — A dedicated, read-only-by-default real-time task manager for local LLM inference (Ollama), hardware telemetry, and CPU/GPU offload inspection.
+> **v0.1.0-alpha.2** — A dedicated, read-only-by-default real-time task manager for local LLM inference (Ollama), hardware telemetry, and CPU/GPU offload inspection.
 
 [日本語版 README はこちら (README.ja.md)](README.ja.md)
 

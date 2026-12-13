@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.1.0-alpha.2] - 2026-12-14
+
+### Changed & Improved
+- **Local Proxy Migration & Hardening**: Replaced `Microsoft.AspNetCore.App` (Kestrel) with BCL `System.Net.HttpListener`, reducing portable ZIP size from 59.8 MB to 47.2 MB. Enforced strict `127.0.0.1`/`localhost`-only binding, `Host` header validation (DNS rebinding protection), `Origin` header validation (CORS protection), 32 MB body cap, and 32-request concurrency limit.
+- **Model-Specific BPE Tokenization**: Added `ModelSpecificBpeTokenizer` using Ollama `/api/show` (`verbose: true`) `tokenizer.ggml.tokens` and `tokenizer.ggml.merges` with lazy `cl100k_base` fallback.
+- **Performance Optimization**: Eliminated per-second full process enumeration in `WindowsMemoryMonitor` and added 3-second caching for per-process CPU and WDDM GPU counters.
+- **UI Polish**: Fixed KPI text truncation on Overview and button clipping on Inference; unified Japanese/English localization across all views; rendered `Unavailable` chart points as gaps (`NaN`) rather than `0`.
+
 ## [v0.1.0-alpha.1] - 2026-12-14
 
 ### Added
