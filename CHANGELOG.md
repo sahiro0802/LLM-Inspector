@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.0-alpha.1] - Preview candidate
+
+### Added and changed
+- Shared 120-second time axis; distinct live, server-average and completed-request throughput semantics.
+- Experimental local adapters for llama.cpp, LM Studio and Strata; host-level heuristic load hints.
+- Incremental GUI collection updates and bounded, throttled token estimation; no cross-request generated-fragment cache.
+- More robust inference completion and proxy shutdown handling; proxy-observed streaming response timing includes tokenizer setup.
+- Updated Tmds.DBus.Protocol to 0.21.3 to address the previously reported advisory.
+- Portable benchmark runs can use isolated settings.
+
+### Validation and limitations
+- 51 non-real-machine tests passed on the development PC before candidate packaging changes. Re-run tests on the candidate.
+- Live external-engine integration, sustained GUI resource use, and controlled cross-engine benchmarking are not yet validated. See known limitations.
+
 ## [v0.1.0-alpha.2] - 2026-12-14
 
 ### Changed & Improved

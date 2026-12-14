@@ -1,10 +1,12 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using LlmInspector.Core.Collections;
 
 namespace LlmInspector.App.Controls;
 
-public sealed record ChartSeries(string Label, IReadOnlyList<double> Values, Color Color, double MaxValue = 100.0);
+public sealed record ChartSeries(string Label, IReadOnlyList<ChartPoint> Values, Color Color,
+    double MaxValue, DateTimeOffset EndUtc);
 
 /// <summary>
 /// Lightweight, Task-Manager-style real-time line chart rendered directly via DrawingContext.
@@ -20,12 +22,9 @@ public sealed class TimeSeriesChartControl : Control
     public static readonly StyledProperty<IBrush?> BorderLineBrushProperty =
         AvaloniaProperty.Register<TimeSeriesChartControl, IBrush?>(nameof(BorderLineBrush), new SolidColorBrush(Color.FromArgb(90, 120, 130, 145)));
 
-    public static readonly StyledProperty<int> MaxPointsProperty =
-        AvaloniaProperty.Register<TimeSeriesChartControl, int>(nameof(MaxPoints), 60);
-
     static TimeSeriesChartControl()
     {
-        AffectsRender<TimeSeriesChartControl>(SeriesProperty, GridBrushProperty, BorderLineBrushProperty, MaxPointsProperty);
+        AffectsRender<TimeSeriesChartControl>(SeriesProperty, GridBrushProperty, BorderLineBrushProperty);
     }
 
     public IReadOnlyList<ChartSeries>? Series
@@ -44,12 +43,6 @@ public sealed class TimeSeriesChartControl : Control
     {
         get => GetValue(BorderLineBrushProperty);
         set => SetValue(BorderLineBrushProperty, value);
-    }
-
-    public int MaxPoints
-    {
-        get => GetValue(MaxPointsProperty);
-        set => SetValue(MaxPointsProperty, value);
     }
 
     public override void Render(DrawingContext context)
@@ -85,52 +78,61 @@ public sealed class TimeSeriesChartControl : Control
             return;
         }
 
-        int maxPoints = Math.Max(10, MaxPoints);
-        double stepX = bounds.Width / (maxPoints - 1);
-
         foreach (ChartSeries series in seriesList)
         {
-            if (series.Values.Count < 2)
-            {
+            if (series.Values.Count == 0)
                 continue;
-            }
 
             double maxVal = series.MaxValue > 0 ? series.MaxValue : 100.0;
-            int count = Math.Min(series.Values.Count, maxPoints);
-            int startIdx = series.Values.Count - count;
-            int xOffset = maxPoints - count;
-
             var geometry = new StreamGeometry();
+            var isolatedPoints = new List<Point>();
             using (StreamGeometryContext ctx = geometry.Open())
             {
                 bool penDown = false;
-                for (int i = 0; i < count; i++)
+                bool hasLine = false;
+                ChartPoint previous = default;
+                Point lastPoint = default;
+                foreach (ChartPoint sample in series.Values)
                 {
-                    double raw = series.Values[startIdx + i];
-                    if (double.IsNaN(raw) || double.IsInfinity(raw))
+                    double fraction = ChartTimeline.XFraction(sample.TimestampUtc, series.EndUtc);
+                    bool valid = double.IsFinite(sample.Value) && fraction >= 0 && fraction <= 1;
+                    if (penDown && (!valid || !ChartTimeline.CanConnect(previous, sample)))
                     {
+                        ctx.EndFigure(false);
+                        if (!hasLine) isolatedPoints.Add(lastPoint);
                         penDown = false;
-                        continue;
                     }
+                    if (!valid)
+                        continue;
 
-                    double v = Math.Clamp(raw, 0.0, maxVal);
-                    double x = (xOffset + i) * stepX;
-                    double y = bounds.Height - (v / maxVal) * (bounds.Height - 4) - 2;
-                    var pt = new Point(x, y);
+                    double v = Math.Clamp(sample.Value, 0.0, maxVal);
+                    var pt = new Point(fraction * bounds.Width,
+                        bounds.Height - (v / maxVal) * (bounds.Height - 4) - 2);
                     if (!penDown)
                     {
                         ctx.BeginFigure(pt, false);
                         penDown = true;
+                        hasLine = false;
                     }
                     else
                     {
                         ctx.LineTo(pt);
+                        hasLine = true;
                     }
+                    previous = sample;
+                    lastPoint = pt;
+                }
+                if (penDown)
+                {
+                    ctx.EndFigure(false);
+                    if (!hasLine) isolatedPoints.Add(lastPoint);
                 }
             }
 
             var linePen = new Pen(new SolidColorBrush(series.Color), 1.75);
             context.DrawGeometry(null, linePen, geometry);
+            foreach (Point point in isolatedPoints)
+                context.DrawEllipse(linePen.Brush, null, point, 1.75, 1.75);
         }
     }
 }

@@ -52,7 +52,12 @@ public sealed class App : Application
                 OnContextUsageObserved = _ollamaMonitor.RecordObservedContextUsage
             };
 
-            var settingsService = new SettingsService();
+            // Automated benchmark runs can opt into a separate settings file.
+            // Normal interactive launches always retain the existing user settings.
+            string? benchmarkSettingsPath = BenchmarkGuiSeconds > 0
+                ? Environment.GetEnvironmentVariable("LLM_INSPECTOR_BENCHMARK_SETTINGS")
+                : null;
+            var settingsService = new SettingsService(benchmarkSettingsPath);
             var locService = new LocalizationService();
 
             _mainViewModel = new MainWindowViewModel(
@@ -112,6 +117,8 @@ public sealed class App : Application
             var vramSamplesMb = new List<double>();
             int selfPid = Environment.ProcessId;
 
+            // Let JIT, initial rendering and hardware discovery settle.
+            await Task.Delay(TimeSpan.FromSeconds(30));
             for (int i = 0; i < BenchmarkGuiSeconds; i++)
             {
                 await Task.Delay(1000);
@@ -142,16 +149,19 @@ public sealed class App : Application
             {
                 startupMs,
                 durationSeconds = BenchmarkGuiSeconds,
+                warmupSeconds = 30,
+                cpuSampleCount = cpuSamples.Count,
+                vramSampleCount = vramSamplesMb.Count,
                 intervalMs = _mainViewModel.SelectedIntervalMs,
                 proxyEnabled = _proxyService?.IsRunning ?? false,
-                cpuAvgPercent = cpuSamples.Count > 0 ? cpuSamples.Average() : 0,
-                cpuMaxPercent = cpuSamples.Count > 0 ? cpuSamples.Max() : 0,
-                workingSetAvgMb = wsSamplesMb.Count > 0 ? wsSamplesMb.Average() : 0,
-                workingSetMaxMb = wsSamplesMb.Count > 0 ? wsSamplesMb.Max() : 0,
-                privateBytesAvgMb = privSamplesMb.Count > 0 ? privSamplesMb.Average() : 0,
-                privateBytesMaxMb = privSamplesMb.Count > 0 ? privSamplesMb.Max() : 0,
-                dedicatedVramAvgMb = vramSamplesMb.Count > 0 ? vramSamplesMb.Average() : 0,
-                dedicatedVramMaxMb = vramSamplesMb.Count > 0 ? vramSamplesMb.Max() : 0
+                cpuAvgPercent = cpuSamples.Count > 0 ? cpuSamples.Average() : (double?)null,
+                cpuMaxPercent = cpuSamples.Count > 0 ? cpuSamples.Max() : (double?)null,
+                workingSetAvgMb = wsSamplesMb.Count > 0 ? wsSamplesMb.Average() : (double?)null,
+                workingSetMaxMb = wsSamplesMb.Count > 0 ? wsSamplesMb.Max() : (double?)null,
+                privateBytesAvgMb = privSamplesMb.Count > 0 ? privSamplesMb.Average() : (double?)null,
+                privateBytesMaxMb = privSamplesMb.Count > 0 ? privSamplesMb.Max() : (double?)null,
+                dedicatedVramAvgMb = vramSamplesMb.Count > 0 ? vramSamplesMb.Average() : (double?)null,
+                dedicatedVramMaxMb = vramSamplesMb.Count > 0 ? vramSamplesMb.Max() : (double?)null
             };
 
             string? dir = Path.GetDirectoryName(BenchmarkGuiOutputPath);

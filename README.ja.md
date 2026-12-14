@@ -3,17 +3,17 @@
 [![Build and Unit Tests](https://img.shields.io/badge/CI-GitHub%20Actions-blue.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **v0.1.0-alpha.2** — ローカルLLM（Ollama）の推論状況、ハードウェア使用状況、CPU/GPUオフロード配置をリアルタイムに可視化する、LLM専用タスクマネージャー。
+> **v0.2.0-alpha.1（プレビュー）** — ローカルLLM（Ollama）の推論状況、ハードウェア使用状況、CPU/GPUオフロード配置をリアルタイムに可視化する、LLM専用タスクマネージャー。
 
 [English README is here (README.md)](README.md)
 
-![Overview](docs/screenshots/01-overview.png)
+![Overview（旧alpha.2の画面）](docs/screenshots/01-overview.png)
 
 ## プロジェクトの目的
 
-LLM Inspectorは既存のチャットアプリを置き換えるものではありません。普段使っているOllamaクライアント（CLI、WebUI、IDE拡張など）と併用できる、軽量・独立した監視・診断ツールです。
+LLM Inspectorは既存のチャットアプリを置き換えるものではありません。普段使っているOllamaクライアント（CLI、WebUI、IDE拡張など）と併用できる、独立した監視・診断ツールです。
 
-## 主な機能 (v0.1.0-alpha.1)
+## 主な機能
 
 - **Windows 11 タスクマネージャー風UI**: ダーク/ライトモード、日本語/英語切替、左側ナビゲーション（`Overview`, `Inference`, `Model Placement`, `Hardware`, `History`, `Settings`）、カスタム軽量リアルタイムグラフ、色だけに依存しない信頼性タグ表示。
 - **Phase 1 — ハードウェア監視**:
@@ -32,6 +32,13 @@ LLM Inspectorは既存のチャットアプリを置き換えるものではあ�
   - 全メトリクスに `[M] Measured` / `[D] Derived` / `[E] Estimated` / `[U] Unavailable` / `[S] Stale` と取得元・単位・時刻を記録。
   - テレメトリ送信なし、プロンプト本文非保存、CSV/JSONエクスポート時のユーザー名・ローカルパス・プライベートIP自動マスク。
 
+## 実験的なマルチエンジン監視
+
+- Overviewからllama.cpp server、LM Studio、Strataのローカルエンドポイント監視を有効化できます。詳細は[設定方法と制限事項](docs/external-engines.md)を参照してください。
+- ライブ速度、サーバー平均、完了リクエスト速度を区別します。共通時間軸グラフと負荷ヒントは統制されたベンチマークや律速原因の確定ではありません。
+- 主対象はWindows x64とNVIDIA GPUです。他エンジンはモックテスト済み、実機検証は未完了です。プレビューの実行ファイルは未署名で、メモリ目標・長時間安定性は未保証です。
+- 自己完結型Portable ZIPを全展開し、同梱ファイルを保持したまま `LlmInspector.App.exe` を起動してください。別途.NETのインストールは不要です。
+
 ## ビルドとテスト
 
 ```powershell
@@ -47,3 +54,5 @@ dotnet test LlmInspector.slnx -c Release --filter "Category!=RealMachine"
 - [第三者ライブラリライセンス一覧](THIRD_PARTY_NOTICES.md)
 - [セキュリティポリシー](SECURITY.md)
 - [コントリビューションガイド](CONTRIBUTING.md)
+
+実験的な他エンジン監視：[設定方法と制限事項](docs/external-engines.md)。

@@ -19,6 +19,8 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
     private readonly ConcurrentDictionary<string, InferenceTelemetrySnapshot> _activeRequests = new();
     private readonly RingBuffer<InferenceHistoryEntry> _history = new(500);
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+    private readonly ConcurrentDictionary<long, Task> _pendingHandlers = new();
+    private long _nextHandlerId;
     private readonly SemaphoreSlim _concurrencyGate = new(MaxConcurrentRequests, MaxConcurrentRequests);
 
     private HttpListener? _listener;
@@ -47,12 +49,12 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
     public async Task StartAsync(string listenUrl, string upstreamUrl, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        await _lifecycleLock.WaitAsync(cancellationToken);
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (IsRunning)
             {
-                await StopInternalAsync();
+                await StopInternalAsync().ConfigureAwait(false);
             }
 
             (string normalizedListen, int port) = ValidateAndNormalizeLoopbackUrl(listenUrl);
@@ -71,7 +73,14 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
 
             var listener = new HttpListener();
             listener.Prefixes.Add($"{normalizedListen}/");
-            listener.Start();
+            try { listener.Start(); }
+            catch
+            {
+                listener.Close();
+                _upstreamClient.Dispose();
+                _upstreamClient = null;
+                throw;
+            }
 
             _listener = listener;
             _acceptCts = new CancellationTokenSource();
@@ -87,10 +96,10 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        await _lifecycleLock.WaitAsync(cancellationToken);
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await StopInternalAsync();
+            await StopInternalAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -157,13 +166,20 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         {
             try
             {
-                await _acceptLoopTask.WaitAsync(TimeSpan.FromSeconds(2));
+                await _acceptLoopTask.ConfigureAwait(false);
             }
             catch
             {
             }
             _acceptLoopTask = null;
         }
+
+        // Accept loop is finished, so no new handlers can be registered.
+        // Cancel/close upstream connections before draining all outstanding handlers.
+        _upstreamClient?.CancelPendingRequests();
+        try { await Task.WhenAll(_pendingHandlers.Values.ToArray()).ConfigureAwait(false); }
+        catch { /* Handler failures are isolated from the listener lifecycle. */ }
+        _pendingHandlers.Clear();
 
         _acceptCts?.Dispose();
         _acceptCts = null;
@@ -195,7 +211,14 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                 break;
             }
 
-            _ = Task.Run(() => HandleContextSafelyAsync(ctx, ct), ct);
+            long id = Interlocked.Increment(ref _nextHandlerId);
+            Task handler = Task.Run(() => HandleContextSafelyAsync(ctx, ct));
+            _pendingHandlers[id] = handler;
+            _ = handler.ContinueWith(completed =>
+            {
+                _ = completed.Exception; // Observe faults before dropping the task.
+                _pendingHandlers.TryRemove(id, out _);
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }
 
@@ -402,6 +425,10 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
             await using Stream upstreamStream = await upstreamResp.Content.ReadAsStreamAsync(linkedCts.Token);
             using var reader = new StreamReader(upstreamStream, Encoding.UTF8);
 
+            bool nativeEndpoint = endpointPath.Equals("/api/generate", StringComparison.OrdinalIgnoreCase)
+                || endpointPath.Equals("/api/chat", StringComparison.OrdinalIgnoreCase);
+            bool isSse = upstreamResp.Content.Headers.ContentType?.MediaType == "text/event-stream";
+            bool sawSseDone = false;
             DateTimeOffset lastEmit = DateTimeOffset.UtcNow;
 
             while (!linkedCts.IsCancellationRequested)
@@ -437,37 +464,36 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                     ? line["data:".Length..].Trim()
                     : line.Trim();
 
+                if (line.StartsWith("data:", StringComparison.Ordinal)) isSse = true;
                 if (jsonPayload == "[DONE]")
                 {
+                    sawSseDone = true;
                     continue;
                 }
 
-                tracker.ProcessStreamChunk(jsonPayload, chunkElapsedMs);
+                tracker.ProcessStreamChunk(jsonPayload, chunkElapsedMs, nativeEndpoint, isSse || upstreamResp.Content.Headers.ContentType?.MediaType == "application/x-ndjson");
 
                 DateTimeOffset now = DateTimeOffset.UtcNow;
                 if ((now - lastEmit).TotalMilliseconds >= 100 || tracker.IsCompletedByUpstream)
                 {
                     lastEmit = now;
                     UpdateActive(tracker.ToSnapshot(
-                        tracker.IsCompletedByUpstream ? InferenceExecutionState.Completed : InferenceExecutionState.Generating,
+                        InferenceExecutionState.Generating,
                         sw.Elapsed.TotalMilliseconds));
                 }
             }
 
             clientResp.Close();
 
-            // Ollama native generate/chat must explicitly report done:true.
-            // EOF alone is not proof of successful generation. Keep existing
-            // OpenAI-compatible endpoint behavior until its separate audit.
-            bool nativeEndpoint = endpointPath.Equals("/api/generate", StringComparison.OrdinalIgnoreCase)
-                || endpointPath.Equals("/api/chat", StringComparison.OrdinalIgnoreCase);
-            bool missingCompletion = nativeEndpoint && !tracker.IsCompletedByUpstream;
+            bool missingCompletion = nativeEndpoint ? !tracker.IsCompletedByUpstream
+                : isSse ? !sawSseDone : !tracker.IsCompletedByUpstream;
             InferenceExecutionState finalState = linkedCts.IsCancellationRequested
                 ? InferenceExecutionState.Cancelled
-                : missingCompletion ? InferenceExecutionState.Failed : InferenceExecutionState.Completed;
-
+                : missingCompletion || tracker.HasUpstreamError ? InferenceExecutionState.Failed : InferenceExecutionState.Completed;
             string? error = finalState == InferenceExecutionState.Failed
-                ? "Upstream ended without done:true."
+                ? tracker.HasUpstreamError ? "Upstream reported an error."
+                    : nativeEndpoint ? "Upstream ended without done:true."
+                    : "Upstream ended without an OpenAI completion marker."
                 : null;
             FinalizeTracker(tracker, finalState, sw.Elapsed.TotalMilliseconds, error);
         }
@@ -581,7 +607,7 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         _history.Add(entry);
         InferenceCompleted?.Invoke(this, entry);
 
-        if (finalSnap.InputTokens.IsAvailable && finalSnap.OutputTokens.IsAvailable)
+        if (finalState == InferenceExecutionState.Completed && !finalSnap.EndpointPath.StartsWith("/v1/", StringComparison.OrdinalIgnoreCase) && finalSnap.InputTokens.Reliability == MetricReliability.Measured && finalSnap.OutputTokens.Reliability == MetricReliability.Measured)
         {
             int totalCtx = finalSnap.InputTokens.Value + finalSnap.OutputTokens.Value;
             OnContextUsageObserved?.Invoke(finalSnap.ModelName, totalCtx, DateTimeOffset.UtcNow);
@@ -611,7 +637,7 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
             return;
         }
         _disposed = true;
-        await StopAsync();
+        await StopAsync().ConfigureAwait(false);
         if (_tokenizerFactory is IDisposable d)
         {
             d.Dispose();
@@ -623,13 +649,13 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
     private sealed class ActiveInferenceTracker
     {
         private readonly ITokenEstimator _estimator;
-        private readonly StringBuilder _accumulatedText = new();
+        private readonly BoundedLiveTokenCounter _counter;
         private readonly Queue<(double ElapsedMs, int TotalEstimatedTokens)> _window = new();
 
         private double? _ttftMs;
         private double? _firstVisibleMs;
-        private int _estimatedOutputTokens;
-        private double _currentTokPerSec;
+        private double? _currentTokPerSec;
+        private double _lastSpeedAtMs;
         private double _maxTokPerSec;
 
         private int? _officialPromptTokens;
@@ -644,6 +670,7 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         public string EndpointPath { get; }
         public DateTimeOffset StartedAtUtc { get; }
         public bool IsCompletedByUpstream { get; private set; }
+        public bool HasUpstreamError { get; private set; }
 
         public ActiveInferenceTracker(
             string requestId,
@@ -657,14 +684,18 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
             EndpointPath = endpointPath;
             StartedAtUtc = startedAtUtc;
             _estimator = estimator;
+            _counter = new BoundedLiveTokenCounter(estimator);
         }
 
-        public void ProcessStreamChunk(string jsonPayload, double elapsedMs)
+        public void ProcessStreamChunk(string jsonPayload, double elapsedMs, bool nativeEndpoint, bool isStreaming)
         {
             try
             {
                 using JsonDocument doc = JsonDocument.Parse(jsonPayload);
                 JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return;
+                if (root.TryGetProperty("error", out JsonElement errorEl) && errorEl.ValueKind != JsonValueKind.Null)
+                    HasUpstreamError = true;
 
                 string? visiblePiece = null;
                 string? thinkingPiece = null;
@@ -691,39 +722,60 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                     thinkingPiece ??= genThinkEl.GetString();
                 }
 
-                if (root.TryGetProperty("choices", out JsonElement choicesEl) && choicesEl.ValueKind == JsonValueKind.Array && choicesEl.GetArrayLength() > 0)
+                if (!nativeEndpoint && root.TryGetProperty("choices", out JsonElement choicesEl) && choicesEl.ValueKind == JsonValueKind.Array && choicesEl.GetArrayLength() > 0)
                 {
                     JsonElement first = choicesEl[0];
-                    if (first.TryGetProperty("delta", out JsonElement deltaEl) &&
-                        deltaEl.TryGetProperty("content", out JsonElement dContent) &&
-                        dContent.ValueKind == JsonValueKind.String)
+                    // A single text transcript cannot represent multiple choices.
+                    if (choicesEl.GetArrayLength() > 1 ||
+                        (first.TryGetProperty("index", out var index) && index.TryGetInt32(out int choiceIndex) && choiceIndex != 0))
+                        _counter.Disable();
+                    if (first.TryGetProperty("finish_reason", out JsonElement finish) && finish.ValueKind == JsonValueKind.String)
+                        IsCompletedByUpstream = true;
+                    if (first.TryGetProperty("text", out JsonElement textEl) && textEl.ValueKind == JsonValueKind.String)
+                        visiblePiece = textEl.GetString();
+                    if (first.TryGetProperty("delta", out JsonElement deltaEl) || first.TryGetProperty("message", out deltaEl))
                     {
-                        visiblePiece = dContent.GetString();
+                        if (deltaEl.TryGetProperty("content", out JsonElement dContent) && dContent.ValueKind == JsonValueKind.String)
+                            visiblePiece = dContent.GetString();
+                        if (deltaEl.TryGetProperty("reasoning_content", out JsonElement reasoning) && reasoning.ValueKind == JsonValueKind.String)
+                            thinkingPiece = reasoning.GetString();
                     }
+                }
+                if (!nativeEndpoint && root.TryGetProperty("usage", out JsonElement usage) && usage.ValueKind == JsonValueKind.Object)
+                {
+                    if (usage.TryGetProperty("prompt_tokens", out var input) && input.TryGetInt32(out int p) && p >= 0)
+                        _officialPromptTokens = p;
+                    if (usage.TryGetProperty("completion_tokens", out var output) && output.TryGetInt32(out int o) && o >= 0)
+                        _officialOutputTokens = o;
                 }
 
                 bool hasAnyToken = !string.IsNullOrEmpty(visiblePiece) || !string.IsNullOrEmpty(thinkingPiece);
                 if (hasAnyToken)
                 {
-                    _ttftMs ??= elapsedMs;
+                    if (isStreaming) _ttftMs ??= elapsedMs;
                     if (!string.IsNullOrEmpty(thinkingPiece))
                     {
-                        _accumulatedText.Append(thinkingPiece);
+                        _counter.Append(thinkingPiece);
                     }
                     if (!string.IsNullOrEmpty(visiblePiece))
                     {
-                        if (_firstVisibleMs is null && !string.IsNullOrWhiteSpace(visiblePiece))
+                        if (isStreaming && _firstVisibleMs is null && !string.IsNullOrWhiteSpace(visiblePiece))
                         {
                             _firstVisibleMs = elapsedMs;
                         }
-                        _accumulatedText.Append(visiblePiece);
+                        _counter.Append(visiblePiece);
                     }
 
-                    _estimatedOutputTokens = _estimator.EstimateTokenCount(_accumulatedText.ToString());
-                    UpdateWindowSpeed(elapsedMs, _estimatedOutputTokens);
+                    if (isStreaming && _counter.TrySample(elapsedMs) && _counter.LastCount is int count)
+                        UpdateWindowSpeed(elapsedMs, count);
+                    if (_counter.IsUnavailable)
+                    {
+                        _window.Clear();
+                        _currentTokPerSec = null;
+                    }
                 }
 
-                if (root.TryGetProperty("done", out JsonElement doneEl) && doneEl.ValueKind == JsonValueKind.True)
+                if (nativeEndpoint && root.TryGetProperty("done", out JsonElement doneEl) && doneEl.ValueKind == JsonValueKind.True)
                 {
                     IsCompletedByUpstream = true;
                     if (root.TryGetProperty("prompt_eval_count", out JsonElement pec) && pec.TryGetInt32(out int pCount))
@@ -765,6 +817,7 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                 _window.Dequeue();
             }
 
+            _currentTokPerSec = null;
             if (_window.Count >= 2)
             {
                 var oldest = _window.Peek();
@@ -772,11 +825,10 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                 int dTok = tokens - oldest.TotalEstimatedTokens;
                 if (dtSec > 0.05 && dTok >= 0)
                 {
-                    _currentTokPerSec = dTok / dtSec;
-                    if (_currentTokPerSec > _maxTokPerSec)
-                    {
-                        _maxTokPerSec = _currentTokPerSec;
-                    }
+                    double speed = dTok / dtSec;
+                    _currentTokPerSec = speed;
+                    _lastSpeedAtMs = elapsedMs;
+                    _maxTokPerSec = Math.Max(_maxTokPerSec, speed);
                 }
             }
         }
@@ -785,43 +837,41 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         {
             DateTimeOffset now = DateTimeOffset.UtcNow;
             string target = $"{ModelName} ({RequestId})";
+            bool final = state is InferenceExecutionState.Completed or InferenceExecutionState.Cancelled or InferenceExecutionState.Failed;
+            if (final && !_officialOutputTokens.HasValue) _counter.TrySample(elapsedMs, force: true);
+            int? estimated = _counter.LastCount;
+            string estimateNote = _estimator.MethodDescription + "; sampled at most every 200 ms; live estimate unavailable above 16384 UTF-16 chars";
 
             MetricValue<int> inputTokens = _officialPromptTokens.HasValue
-                ? MetricValue<int>.Measured(_officialPromptTokens.Value, "Ollama API (prompt_eval_count)", "tokens", target, now)
+                ? MetricValue<int>.Measured(_officialPromptTokens.Value, EndpointPath.StartsWith("/v1/", StringComparison.OrdinalIgnoreCase) ? "OpenAI-compatible usage.prompt_tokens" : "Ollama API (prompt_eval_count)", "tokens", target, now)
                 : MetricValue<int>.Unavailable("Ollama API", "tokens", target, "Reported upon completion", now);
 
             MetricValue<int> outputTokens = _officialOutputTokens.HasValue
-                ? MetricValue<int>.Measured(_officialOutputTokens.Value, "Ollama API (eval_count)", "tokens", target, now)
-                : (_estimatedOutputTokens > 0
-                    ? MetricValue<int>.Estimated(_estimatedOutputTokens, "Detailed Proxy BPE Estimator", "tokens", target, _estimator.MethodDescription, now)
-                    : MetricValue<int>.Unavailable("Detailed Proxy", "tokens", target, "No tokens generated yet", now));
+                ? MetricValue<int>.Measured(_officialOutputTokens.Value, EndpointPath.StartsWith("/v1/", StringComparison.OrdinalIgnoreCase) ? "OpenAI-compatible usage.completion_tokens" : "Ollama API (eval_count)", "tokens", target, now)
+                : (estimated is int count
+                    ? MetricValue<int>.Estimated(count, "Detailed Proxy BPE Estimator", "tokens", target, estimateNote, now)
+                    : MetricValue<int>.Unavailable("Detailed Proxy", "tokens", target, _counter.IsUnavailable ? "Live estimation limit or failure; awaiting official count" : "No tokens generated yet", now));
 
             MetricValue<double> avgSpeed;
             if (_officialOutputTokens.HasValue && _officialEvalMs is > 0)
             {
                 double tps = _officialOutputTokens.Value / (_officialEvalMs.Value / 1000.0);
                 avgSpeed = MetricValue<double>.Derived(tps, "Ollama API (eval_count / eval_duration)", "tok/s", target, now);
-                if (tps > _maxTokPerSec)
-                {
-                    _maxTokPerSec = tps;
-                }
             }
-            else if (_estimatedOutputTokens > 0 && _ttftMs.HasValue && elapsedMs > _ttftMs.Value + 20)
+            else if (estimated is > 0 && _ttftMs.HasValue && elapsedMs > _ttftMs.Value + 20)
             {
                 double genSec = (elapsedMs - _ttftMs.Value) / 1000.0;
-                double estAvg = _estimatedOutputTokens / genSec;
-                avgSpeed = MetricValue<double>.Estimated(estAvg, "Detailed Proxy BPE Estimator", "tok/s", target, _estimator.MethodDescription, now);
+                double estAvg = estimated.Value / genSec;
+                avgSpeed = MetricValue<double>.Estimated(estAvg, "Detailed Proxy BPE Estimator", "tok/s", target, estimateNote, now);
             }
             else
             {
                 avgSpeed = MetricValue<double>.Unavailable("Detailed Proxy", "tok/s", target, "Awaiting generation samples", now);
             }
 
-            MetricValue<double> curSpeed = _currentTokPerSec > 0 && state == InferenceExecutionState.Generating
-                ? MetricValue<double>.Estimated(_currentTokPerSec, "Detailed Proxy 1s sliding window", "tok/s", target, _estimator.MethodDescription, now)
-                : (state == InferenceExecutionState.Completed && avgSpeed.IsAvailable
-                    ? avgSpeed
-                    : MetricValue<double>.Unavailable("Detailed Proxy", "tok/s", target, "Not actively streaming", now));
+            MetricValue<double> curSpeed = _currentTokPerSec is double current && state == InferenceExecutionState.Generating && elapsedMs - _lastSpeedAtMs <= 1000
+                ? MetricValue<double>.Estimated(current, "Detailed Proxy 1s sliding window", "tok/s", target, estimateNote, now.AddMilliseconds(_lastSpeedAtMs - elapsedMs))
+                : MetricValue<double>.Unavailable("Detailed Proxy", "tok/s", target, "Not actively streaming or insufficient samples", now);
 
             MetricValue<double> maxSpeed = _maxTokPerSec > 0
                 ? MetricValue<double>.Estimated(_maxTokPerSec, "Detailed Proxy peak window", "tok/s", target, _estimator.MethodDescription, now)
@@ -833,11 +883,11 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
 
             MetricValue<double> ttft = _ttftMs.HasValue
                 ? MetricValue<double>.Measured(_ttftMs.Value, "Detailed Proxy (first received text chunk; includes tokenizer setup)", "ms", target, now)
-                : MetricValue<double>.Unavailable("Detailed Proxy", "ms", target, "Awaiting first token", now);
+                : MetricValue<double>.Unavailable("Detailed Proxy", "ms", target, "No streaming text timing observed", now);
 
             MetricValue<double> firstVisible = _firstVisibleMs.HasValue
                 ? MetricValue<double>.Measured(_firstVisibleMs.Value, "Detailed Proxy (first visible non-thinking text)", "ms", target, now)
-                : MetricValue<double>.Unavailable("Detailed Proxy", "ms", target, "Awaiting visible answer content", now);
+                : MetricValue<double>.Unavailable("Detailed Proxy", "ms", target, "No streaming visible text timing observed", now);
 
             MetricValue<double> loadDur = _officialLoadMs.HasValue
                 ? MetricValue<double>.Measured(_officialLoadMs.Value, "Ollama API (load_duration)", "ms", target, now)

@@ -35,11 +35,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly LocalizationService _loc;
     private readonly InternalBenchmarkClient _benchmarkClient = new();
 
-    private readonly RingBuffer<double> _cpuHistory = new(120);
-    private readonly RingBuffer<double> _gpuHistory = new(120);
-    private readonly RingBuffer<double> _vramHistory = new(120);
-    private readonly RingBuffer<double> _ramHistory = new(120);
-    private readonly RingBuffer<double> _tokPerSecHistory = new(120);
+    private readonly ChartTimeline _chartTimeline = new();
 
     private CancellationTokenSource? _ollamaPollCts;
     private Task? _ollamaPollTask;
@@ -85,6 +81,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _genSpeedTag = "[U]";
 
     // Charts
+    [ObservableProperty] private string _chartTokenScaleText = "tok/s: 0 - 20";
     [ObservableProperty] private IReadOnlyList<ChartSeries> _overviewComparisonSeries = Array.Empty<ChartSeries>();
     [ObservableProperty] private IReadOnlyList<ChartSeries> _cpuChartSeries = Array.Empty<ChartSeries>();
     [ObservableProperty] private IReadOnlyList<ChartSeries> _gpuChartSeries = Array.Empty<ChartSeries>();
@@ -497,7 +494,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             if (snap.CurrentTokensPerSec.IsAvailable)
             {
-                _tokPerSecHistory.Add(snap.CurrentTokensPerSec.Value);
                 GenSpeedHeadline = $"{snap.CurrentTokensPerSec.Value:F1} tok/s";
                 GenSpeedSubtext = $"{snap.ModelName} | Avg {MetricFormatHelpers.FormatMetricDouble(snap.AverageTokensPerSec)}";
                 GenSpeedTag = snap.CurrentTokensPerSec.Reliability.ToShortTag();
@@ -510,7 +506,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             }
 
             RefreshActiveRequests();
-            UpdateCharts();
         });
     }
 
@@ -518,6 +513,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     {
         Dispatcher.UIThread.Post(() =>
         {
+            _lastOllamaCompletion = entry;
             HistoryRows.Insert(0, new HistoryRowDisplay(
                 entry.RequestId,
                 entry.ModelName,
@@ -541,10 +537,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private void RefreshActiveRequests()
     {
-        ActiveRequests.Clear();
-        foreach (InferenceTelemetrySnapshot r in _proxyService.ActiveRequests)
-        {
-            ActiveRequests.Add(new ActiveRequestRowDisplay(
+        var next = _proxyService.ActiveRequests.Select(r => new ActiveRequestRowDisplay(
                 r.RequestId,
                 r.ModelName,
                 r.State.ToString(),
@@ -557,8 +550,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 MetricFormatHelpers.FormatMetricDouble(r.TimeToFirstVisibleAnswerMs, "F0"),
                 MetricFormatHelpers.FormatMetricDouble(r.ModelLoadDurationMs, "F0"),
                 MetricFormatHelpers.FormatMetricDouble(r.TotalDurationMs, "F0"),
-                r.OutputTokens.Reliability.ToShortTag()));
-        }
+                r.OutputTokens.Reliability.ToShortTag())).ToArray();
+        CollectionSync.ByKey(ActiveRequests, next, r => r.RequestId,
+            (current, incoming) => current.UpdateFrom(incoming));
     }
 
     private void UpdateHardwareUi(HardwareSnapshot hw)
@@ -576,29 +570,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         CpuTempText = MetricFormatHelpers.FormatMetricDouble(hw.Cpu.TemperatureCelsius, "F1");
         CpuTempTag = hw.Cpu.TemperatureCelsius.Reliability.ToShortTag();
 
-        _cpuHistory.Add(cpuVal);
+        var coreLabels = hw.Cpu.CoreUtilizationsPercent.Select((c, i) =>
+            $"C{i:00}: {(c.IsAvailable ? $"{c.Value:F0}%" : "N/A")}").ToArray();
+        CollectionSync.ByIndex(CoreUtilizationLabels, coreLabels);
 
-        CoreUtilizationLabels.Clear();
-        for (int i = 0; i < hw.Cpu.CoreUtilizationsPercent.Count; i++)
-        {
-            var c = hw.Cpu.CoreUtilizationsPercent[i];
-            CoreUtilizationLabels.Add($"C{i:00}: {(c.IsAvailable ? $"{c.Value:F0}%" : "N/A")}");
-        }
-
-        CpuProcesses.Clear();
-        foreach (CpuProcessUsage p in hw.Cpu.TopProcesses)
-        {
-            CpuProcesses.Add(new ProcessRowDisplay(
+        var cpuProcesses = hw.Cpu.TopProcesses.Select(p => new ProcessRowDisplay(
                 p.Pid,
                 p.Name,
                 MetricFormatHelpers.FormatMetricDouble(p.CpuPercent),
                 MetricFormatHelpers.FormatMetricBytes(p.WorkingSetBytes),
                 p.CpuPercent.Reliability.ToShortTag(),
-                p.IsOllamaRelated));
-        }
+                p.IsOllamaRelated)).ToArray();
+        CollectionSync.ByKey(CpuProcesses, cpuProcesses, p => (p.Pid, p.Name),
+            (current, incoming) => current.UpdateFrom(incoming));
 
         // GPU
-        GpuCards.Clear();
+        var gpuCards = new List<GpuCardDisplay>(hw.Gpus.Count);
         double primaryGpuUtil = double.NaN;
         double primaryVramPct = double.NaN;
         if (hw.Gpus.Count > 0)
@@ -627,7 +614,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                     gp.VramBytes.Reliability.ToShortTag(),
                     gp.IsOllamaRelated)).ToList();
 
-                GpuCards.Add(new GpuCardDisplay(
+                gpuCards.Add(new GpuCardDisplay(
                     g.Index,
                     g.Name.Value ?? $"GPU {g.Index}",
                     g.Vendor,
@@ -658,14 +645,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             VramTag = "[U]";
         }
 
-        _gpuHistory.Add(primaryGpuUtil);
-        _vramHistory.Add(primaryVramPct);
+        CollectionSync.ByKey(GpuCards, gpuCards, g => (g.Index, g.Name, g.Vendor),
+            (current, incoming) => current.UpdateFrom(incoming));
 
         // RAM
         if (hw.Memory.TotalBytes.IsAvailable && hw.Memory.UsedBytes.IsAvailable && hw.Memory.TotalBytes.Value > 0)
         {
             double ramPct = (double)hw.Memory.UsedBytes.Value / hw.Memory.TotalBytes.Value * 100.0;
-            _ramHistory.Add(ramPct);
             RamHeadline = $"{MetricFormatHelpers.FormatBytes(hw.Memory.UsedBytes.Value)} / {MetricFormatHelpers.FormatBytes(hw.Memory.TotalBytes.Value)}";
             RamSubtext = $"{ramPct:F1}% | Ollama: {MetricFormatHelpers.FormatMetricBytes(hw.Memory.OllamaProcessesWorkingSetBytes)}";
             RamTag = hw.Memory.UsedBytes.Reliability.ToShortTag();
@@ -680,12 +666,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         string appRam = MetricFormatHelpers.FormatMetricBytes(hw.AppWorkingSetBytes);
         StatusAppFootprintText = $"Inspector: CPU {appCpu} | RAM {appRam}";
 
-        if (_proxyService.ActiveRequests.Count == 0)
+        var (speed, requestId) = ChartTimeline.SampleInference(
+            _proxyService.IsRunning, _proxyService.ActiveRequests, hw.TimestampUtc);
+        if (_chartTimeline.TryAdd(new ChartFrame(hw.TimestampUtc, cpuVal,
+            primaryGpuUtil, primaryVramPct, speed, requestId)))
         {
-            _tokPerSecHistory.Add(_proxyService.IsRunning ? 0.0 : double.NaN);
+            UpdateCharts(hw.TimestampUtc);
+            UpdateObservationUi(hw);
         }
-
-        UpdateCharts();
     }
 
     private void UpdateOllamaUi(OllamaSnapshot ol)
@@ -694,10 +682,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         OllamaVersionText = ol.Version.IsAvailable ? (ol.Version.Value ?? "Unavailable") : "Unavailable";
         OllamaDiscoverySource = ol.DiscoverySource;
 
-        LoadedModels.Clear();
-        foreach (LoadedModelPlacement m in ol.LoadedModels)
-        {
-            LoadedModels.Add(new ModelPlacementRowDisplay(
+        var loadedModels = ol.LoadedModels.Select(m => new ModelPlacementRowDisplay(
                 m.ModelName,
                 m.LoadState.ToString(),
                 m.PlacementSummary,
@@ -712,8 +697,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                     : $"Unavailable {m.LayerOffloadPercent.Reliability.ToShortTag()}",
                 $"Cfg: {MetricFormatHelpers.FormatMetricInt(m.ConfiguredContextLength)} | Act: {MetricFormatHelpers.FormatMetricInt(m.ActualContextUsageTokens)}",
                 $"{MetricFormatHelpers.FormatMetricBytes(m.KvCacheBytes)} {m.KvCacheBytes.Reliability.ToShortTag()}",
-                $"{m.LayerOffloadPercent.Note ?? m.VramPlacementPercent.Note ?? ""}"));
-        }
+                $"{m.LayerOffloadPercent.Note ?? m.VramPlacementPercent.Note ?? ""}")).ToArray();
+        CollectionSync.ByKey(LoadedModels, loadedModels, m => m.ModelName,
+            (current, incoming) => current.UpdateFrom(incoming));
 
         var names = ol.InstalledModels.Select(m => m.Name).ToList();
         if (!names.SequenceEqual(InstalledModelNames))
@@ -733,28 +719,31 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         RefreshStatusBadges();
     }
 
-    private void UpdateCharts()
+    private void UpdateCharts(DateTimeOffset endUtc)
     {
-        double[] cpuArr = _cpuHistory.ToArray();
-        double[] gpuArr = _gpuHistory.ToArray();
-        double[] tokArr = _tokPerSecHistory.ToArray();
-        double maxTokObserved = tokArr.Where(v => !double.IsNaN(v) && !double.IsInfinity(v)).DefaultIfEmpty(0).Max();
-        double maxTok = Math.Max(20.0, maxTokObserved * 1.15);
+        ChartFrame[] frames = _chartTimeline.GetWindow(endUtc);
+        ChartPoint[] cpuArr = frames.Select(f => new ChartPoint(f.TimestampUtc, f.CpuPercent)).ToArray();
+        ChartPoint[] gpuArr = frames.Select(f => new ChartPoint(f.TimestampUtc, f.GpuPercent)).ToArray();
+        ChartPoint[] tokArr = frames.Select(f => new ChartPoint(f.TimestampUtc, f.TokensPerSecond, f.RequestId)).ToArray();
+        double maxTokObserved = tokArr.Select(p => p.Value).Where(double.IsFinite).DefaultIfEmpty(0).Max();
+        double maxTok = Math.Max(20.0, Math.Ceiling(maxTokObserved * 1.15));
+        ChartTokenScaleText = $"tok/s: 0 - {maxTok:F0}";
 
         OverviewComparisonSeries =
         [
-            new ChartSeries("CPU %", cpuArr, Color.FromRgb(59, 130, 246), 100.0),
-            new ChartSeries("GPU %", gpuArr, Color.FromRgb(16, 185, 129), 100.0),
-            new ChartSeries("tok/s", tokArr, Color.FromRgb(245, 158, 11), maxTok)
+            new ChartSeries("CPU %", cpuArr, Color.FromRgb(59, 130, 246), 100.0, endUtc),
+            new ChartSeries("GPU %", gpuArr, Color.FromRgb(16, 185, 129), 100.0, endUtc),
+            new ChartSeries("tok/s", tokArr, Color.FromRgb(245, 158, 11), maxTok, endUtc)
         ];
 
-        CpuChartSeries = [new ChartSeries("CPU %", cpuArr, Color.FromRgb(59, 130, 246), 100.0)];
+        CpuChartSeries = [new ChartSeries("CPU %", cpuArr, Color.FromRgb(59, 130, 246), 100.0, endUtc)];
         GpuChartSeries =
         [
-            new ChartSeries("GPU %", gpuArr, Color.FromRgb(16, 185, 129), 100.0),
-            new ChartSeries("VRAM %", _vramHistory.ToArray(), Color.FromRgb(168, 85, 247), 100.0)
+            new ChartSeries("GPU %", gpuArr, Color.FromRgb(16, 185, 129), 100.0, endUtc),
+            new ChartSeries("VRAM %", frames.Select(f => new ChartPoint(f.TimestampUtc, f.VramPercent)).ToArray(),
+                Color.FromRgb(168, 85, 247), 100.0, endUtc)
         ];
-        InferenceChartSeries = [new ChartSeries("tok/s", tokArr, Color.FromRgb(245, 158, 11), maxTok)];
+        InferenceChartSeries = [new ChartSeries("tok/s", tokArr, Color.FromRgb(245, 158, 11), maxTok, endUtc)];
     }
 
     private void RefreshStatusBadges()
@@ -826,6 +815,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
         _disposed = true;
+        DisposeExternalEngines();
         _hardwareCoordinator.SnapshotUpdated -= OnHardwareSnapshotUpdated;
         _ollamaMonitor.SnapshotUpdated -= OnOllamaSnapshotUpdated;
         _proxyService.ActiveInferenceUpdated -= OnActiveInferenceUpdated;

@@ -17,7 +17,6 @@ public sealed partial class ModelSpecificBpeTokenizer : ITokenEstimator
     private readonly Dictionary<(string, string), int> _mergeRanks;
     private readonly HashSet<string> _specialTokens;
     private readonly Regex? _specialTokenRegex;
-    private readonly ConcurrentDictionary<string, int> _wordTokenCountCache = new(StringComparer.Ordinal);
 
     public string ModelName { get; }
     public bool IsModelSpecific => true;
@@ -108,18 +107,9 @@ public sealed partial class ModelSpecificBpeTokenizer : ITokenEstimator
         foreach (Match m in PreTokenizeRegex().Matches(text))
         {
             string chunk = m.Value;
-            if (_wordTokenCountCache.TryGetValue(chunk, out int cached))
-            {
-                total += cached;
-                continue;
-            }
-
+            // Do not retain generated user text in a shared, cross-request cache.
             string encoded = EncodeUtf8ToByteLevelUnicode(chunk);
             int count = ApplyBpe(encoded);
-            if (_wordTokenCountCache.Count < 8192)
-            {
-                _wordTokenCountCache.TryAdd(chunk, count);
-            }
             total += count;
         }
         return total;
@@ -230,7 +220,8 @@ public sealed class ModelSpecificTokenizerFactory : ITokenEstimatorFactory, IDis
             return _fallback;
         }
 
-        if (_cache.TryGetValue(modelName, out ITokenEstimator? cached))
+        string cacheKey = upstreamUrl.TrimEnd('/') + "\n" + modelName;
+        if (_cache.TryGetValue(cacheKey, out ITokenEstimator? cached))
         {
             return cached;
         }
@@ -238,21 +229,21 @@ public sealed class ModelSpecificTokenizerFactory : ITokenEstimatorFactory, IDis
         await _fetchLock.WaitAsync(cancellationToken);
         try
         {
-            if (_cache.TryGetValue(modelName, out cached))
+            if (_cache.TryGetValue(cacheKey, out cached))
             {
                 return cached;
             }
 
             ITokenEstimator? loaded = await TryLoadFromOllamaAsync(upstreamUrl, modelName, cancellationToken);
-            ITokenEstimator chosen = loaded ?? _fallback;
+            if (loaded is null) return _fallback; // Transient failures may be retried.
 
             // Cap cache to 2 models to keep RAM footprint bounded
             if (_cache.Count >= 2)
             {
                 _cache.Clear();
             }
-            _cache[modelName] = chosen;
-            return chosen;
+            _cache[cacheKey] = loaded;
+            return loaded;
         }
         finally
         {
@@ -319,6 +310,10 @@ public sealed class ModelSpecificTokenizerFactory : ITokenEstimatorFactory, IDis
             }
 
             return new ModelSpecificBpeTokenizer(modelName, tokens, merges, tokenTypes);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {

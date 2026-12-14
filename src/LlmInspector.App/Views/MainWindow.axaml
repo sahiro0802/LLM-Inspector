@@ -4,7 +4,7 @@
         xmlns:ctrl="using:LlmInspector.App.Controls"
         x:Class="LlmInspector.App.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
-        Title="LLM Inspector v0.1.0-alpha.1"
+        Title="LLM Inspector v0.2.0-alpha.1"
         Width="1220" Height="780"
         MinWidth="920" MinHeight="600">
 
@@ -128,7 +128,8 @@
                   <TextBlock Text="{Binding OverviewChartTitleLabel}" Classes="section-title"/>
                   <TextBlock Grid.Column="1" Text="{Binding SelectedIntervalMs, StringFormat='Interval: {0} ms'}" Classes="muted"/>
                 </Grid>
-                <ctrl:TimeSeriesChartControl Height="170" MaxPoints="120" Series="{Binding OverviewComparisonSeries}"/>
+                <ctrl:TimeSeriesChartControl Height="170" Series="{Binding OverviewComparisonSeries}"/>
+                <TextBlock Text="{Binding ChartTokenScaleText}" Classes="muted"/>
               </StackPanel>
             </Border>
 
@@ -158,6 +159,32 @@
                 </ItemsControl>
               </StackPanel>
             </Border>
+            <Border Classes="panel">
+              <StackPanel Spacing="8">
+                <TextBlock Text="Engine observations / エンジン比較（観測値）" Classes="section-title"/>
+                <TextBlock Text="Not a controlled benchmark. Live, server average and last request values have different scopes. / 同一条件のベンチマークではありません。" TextWrapping="Wrap" Classes="muted"/>
+                <TextBlock Text="Orange / 橙: Ollama proxy single request | Purple / 紫: Strata engine live" TextWrapping="Wrap" Classes="muted"/>
+                <ctrl:TimeSeriesChartControl Height="150" Series="{Binding EngineThroughputSeries}"/>
+                <TextBlock Text="{Binding EngineThroughputScaleText}" Classes="muted"/>
+                <TextBlock Text="{Binding EngineComparisonText}" TextWrapping="Wrap"/>
+                <TextBlock Text="Host load hints / 負荷の診断候補" Classes="section-title"/>
+                <TextBlock Text="{Binding LoadDiagnosisText}" TextWrapping="Wrap"/>
+                <TextBlock Text="System-wide observations; not proof of an LLM bottleneck. / PC全体の観測であり、原因の確定ではありません。" TextWrapping="Wrap" Classes="muted"/>
+                <Separator/>
+                <TextBlock Text="External engines / その他の推論エンジン" Classes="section-title"/>
+                <CheckBox Content="Enable read-only monitoring / 読み取り専用監視 (3s)" IsChecked="{Binding ExternalMonitoringEnabled}"/>
+                <TextBlock Text="Local HTTP only. Set distinct ports; blank disables an engine. No inference is started. / ローカルHTTPのみ。空欄は無効。" TextWrapping="Wrap" Classes="muted"/>
+                <TextBlock Text="llama.cpp (server --metrics)" FontWeight="SemiBold"/>
+                <TextBox Text="{Binding LlamaCppEndpoint}" Watermark="http://127.0.0.1:8081"/>
+                <TextBlock Text="{Binding LlamaCppSummary}" TextWrapping="Wrap"/>
+                <TextBlock Text="LM Studio (local server)" FontWeight="SemiBold"/>
+                <TextBox Text="{Binding LmStudioEndpoint}"/>
+                <TextBlock Text="{Binding LmStudioSummary}" TextWrapping="Wrap"/>
+                <TextBlock Text="Strata" FontWeight="SemiBold"/>
+                <TextBox Text="{Binding StrataEndpoint}"/>
+                <TextBlock Text="{Binding StrataSummary}" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
           </StackPanel>
 
           <!-- 2. INFERENCE -->
@@ -177,7 +204,8 @@
             <Border Classes="panel">
               <StackPanel Spacing="6">
                 <TextBlock Text="{Binding InferenceChartTitleLabel}" Classes="section-title"/>
-                <ctrl:TimeSeriesChartControl Height="150" MaxPoints="120" Series="{Binding InferenceChartSeries}"/>
+                <ctrl:TimeSeriesChartControl Height="150" Series="{Binding InferenceChartSeries}"/>
+                <TextBlock Text="{Binding ChartTokenScaleText}" Classes="muted"/>
               </StackPanel>
             </Border>
 
@@ -275,7 +303,7 @@
                   <TextBlock Grid.Column="1" Text="{Binding CpuClockText, StringFormat='Clock: {0}'}"/>
                   <TextBlock Grid.Column="2" Text="{Binding CpuTempText, StringFormat='Temp: {0}'}"/>
                 </Grid>
-                <ctrl:TimeSeriesChartControl Height="100" MaxPoints="120" Series="{Binding CpuChartSeries}"/>
+                <ctrl:TimeSeriesChartControl Height="100" Series="{Binding CpuChartSeries}"/>
                 <ItemsControl ItemsSource="{Binding CoreUtilizationLabels}">
                   <ItemsControl.ItemsPanel>
                     <ItemsPanelTemplate>

@@ -99,17 +99,17 @@ public sealed class HardwareMonitorCoordinator : IHardwareMonitorCoordinator
                 // Keep monitor alive on transient errors
             }
 
+            // Avoid an immediate busy loop after an over-budget sample.
             TimeSpan delay = _samplingInterval - sw.Elapsed;
-            if (delay > TimeSpan.FromMilliseconds(20))
+            if (delay < TimeSpan.FromMilliseconds(20))
+                delay = _samplingInterval;
+            try
             {
-                try
-                {
-                    await Task.Delay(delay, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
+                await Task.Delay(delay, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
             }
         }
     }
