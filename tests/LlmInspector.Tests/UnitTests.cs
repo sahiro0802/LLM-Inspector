@@ -322,6 +322,76 @@ public sealed class CoreAndOllamaUnitTests
         await upstreamLoop;
     }
 
+    [Theory]
+    [InlineData("/api/generate", true)]
+    [InlineData("/api/generate", false)]
+    [InlineData("/api/chat", true)]
+    [InlineData("/api/chat", false)]
+    public async Task OllamaNativeProxy_RequiresDoneAndIncludesTokenizerSetup(string endpoint, bool done)
+    {
+        int upstreamPort = GetFreePort();
+        using var upstream = new HttpListener();
+        upstream.Prefixes.Add($"http://127.0.0.1:{upstreamPort}/");
+        upstream.Start();
+        int proxyPort = GetFreePort();
+        Task serve = Task.Run(async () =>
+        {
+            HttpListenerContext ctx = await upstream.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            using var reader = new StreamReader(ctx.Request.InputStream);
+            await reader.ReadToEndAsync();
+            ctx.Response.ContentType = "application/x-ndjson";
+            byte[] bytes = Encoding.UTF8.GetBytes(done
+                ? "{\"response\":\"hello\",\"done\":false}\n{\"done\":true,\"eval_count\":1,\"eval_duration\":100000000}\n"
+                : "{\"response\":\"hello\",\"done\":false}\n");
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+            ctx.Response.Close();
+        });
+
+        await using var proxy = new OllamaInferenceProxy(new DelayedTestEstimatorFactory());
+        var completed = new TaskCompletionSource<InferenceHistoryEntry>(TaskCreationOptions.RunContinuationsAsynchronously);
+        proxy.InferenceCompleted += (_, entry) => completed.TrySetResult(entry);
+        await proxy.StartAsync($"http://127.0.0.1:{proxyPort}", $"http://127.0.0.1:{upstreamPort}");
+        using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false })
+        {
+            Timeout = TimeSpan.FromSeconds(10)
+        };
+        using var response = await client.PostAsJsonAsync($"http://127.0.0.1:{proxyPort}{endpoint}",
+            new { model = "mock", stream = true });
+        response.EnsureSuccessStatusCode();
+        Assert.Contains("hello", await response.Content.ReadAsStringAsync());
+        var history = await completed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(done ? InferenceExecutionState.Completed : InferenceExecutionState.Failed, history.FinalState);
+        Assert.True(history.TtftMs.IsAvailable);
+        Assert.True(history.TtftMs.Value >= 200, $"Tokenizer initialization excluded: {history.TtftMs.Value} ms");
+        if (done)
+        {
+            Assert.Equal(1, history.OutputTokens.Value);
+            Assert.Equal(MetricReliability.Measured, history.OutputTokens.Reliability);
+        }
+        else
+        {
+            Assert.Equal("Upstream ended without done:true.", history.ErrorMessage);
+        }
+        await serve;
+    }
+
+    private sealed class DelayedTestEstimatorFactory : ITokenEstimatorFactory
+    {
+        public async Task<ITokenEstimator> GetEstimatorAsync(string upstreamUrl, string modelName,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(250, cancellationToken);
+            return new TestEstimator();
+        }
+    }
+
+    private sealed class TestEstimator : ITokenEstimator
+    {
+        public bool IsModelSpecific => false;
+        public string MethodDescription => "Test estimator only";
+        public int EstimateTokenCount(string text) => text.Length;
+    }
+
     private static int GetFreePort()
     {
         using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);

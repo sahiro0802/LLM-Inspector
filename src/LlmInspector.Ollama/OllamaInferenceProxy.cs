@@ -370,8 +370,9 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
         string requestId = Guid.NewGuid().ToString("N")[..8];
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
 
-        ITokenEstimator estimator = await _tokenizerFactory.GetEstimatorAsync(UpstreamUrl, modelName, serverCt);
+        // Include tokenizer setup in proxy-observed request latency.
         var sw = Stopwatch.StartNew();
+        ITokenEstimator estimator = await _tokenizerFactory.GetEstimatorAsync(UpstreamUrl, modelName, serverCt);
 
         var tracker = new ActiveInferenceTracker(requestId, modelName, endpointPath, startedAt, estimator);
         UpdateActive(tracker.ToSnapshot(InferenceExecutionState.ProcessingPrompt, sw.Elapsed.TotalMilliseconds));
@@ -411,6 +412,8 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                     break;
                 }
 
+                // Timestamp receipt before downstream write/flush can add delay.
+                double chunkElapsedMs = sw.Elapsed.TotalMilliseconds;
                 byte[] lineBytes = Encoding.UTF8.GetBytes(line + "\n");
                 try
                 {
@@ -439,7 +442,7 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                     continue;
                 }
 
-                tracker.ProcessStreamChunk(jsonPayload, sw.Elapsed.TotalMilliseconds);
+                tracker.ProcessStreamChunk(jsonPayload, chunkElapsedMs);
 
                 DateTimeOffset now = DateTimeOffset.UtcNow;
                 if ((now - lastEmit).TotalMilliseconds >= 100 || tracker.IsCompletedByUpstream)
@@ -453,11 +456,20 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
 
             clientResp.Close();
 
+            // Ollama native generate/chat must explicitly report done:true.
+            // EOF alone is not proof of successful generation. Keep existing
+            // OpenAI-compatible endpoint behavior until its separate audit.
+            bool nativeEndpoint = endpointPath.Equals("/api/generate", StringComparison.OrdinalIgnoreCase)
+                || endpointPath.Equals("/api/chat", StringComparison.OrdinalIgnoreCase);
+            bool missingCompletion = nativeEndpoint && !tracker.IsCompletedByUpstream;
             InferenceExecutionState finalState = linkedCts.IsCancellationRequested
                 ? InferenceExecutionState.Cancelled
-                : InferenceExecutionState.Completed;
+                : missingCompletion ? InferenceExecutionState.Failed : InferenceExecutionState.Completed;
 
-            FinalizeTracker(tracker, finalState, sw.Elapsed.TotalMilliseconds, null);
+            string? error = finalState == InferenceExecutionState.Failed
+                ? "Upstream ended without done:true."
+                : null;
+            FinalizeTracker(tracker, finalState, sw.Elapsed.TotalMilliseconds, error);
         }
         catch (OperationCanceledException)
         {
@@ -820,7 +832,7 @@ public sealed class OllamaInferenceProxy : IInferenceProxyService
                 : MetricValue<double>.Unavailable("Ollama API", "tok/s", target, "Reported upon completion", now);
 
             MetricValue<double> ttft = _ttftMs.HasValue
-                ? MetricValue<double>.Measured(_ttftMs.Value, "Detailed Proxy (first stream token)", "ms", target, now)
+                ? MetricValue<double>.Measured(_ttftMs.Value, "Detailed Proxy (first received text chunk; includes tokenizer setup)", "ms", target, now)
                 : MetricValue<double>.Unavailable("Detailed Proxy", "ms", target, "Awaiting first token", now);
 
             MetricValue<double> firstVisible = _firstVisibleMs.HasValue
